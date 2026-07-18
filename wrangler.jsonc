@@ -54,7 +54,7 @@
   // noted.
   "vars": {
     "TXLINE_STREAM_URL": "https://txline.example.com/v1/world-cup/sse",
-    "SOLANA_PROGRAM_ID": "hedgeXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "SOLANA_PROGRAM_ID": "FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh",
     // Risk personality defaults; overridable per deployment.
     "EMA_ALPHA": "0.18",
     "ADAPT_LR": "0.05",

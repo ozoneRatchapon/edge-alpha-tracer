@@ -8,6 +8,13 @@ skip-lint = false
 [programs.localnet]
 hedge_program = "FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh"
 
+# Deployed instance (verified live: `solana program show` against devnet
+# returns the correct authority, data length, and rent balance). `localnet`
+# stays the default provider cluster below so `anchor test` keeps spinning up
+# its ephemeral validator; flip the provider to `devnet` only for a redeploy.
+[programs.devnet]
+hedge_program = "FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh"
+
 [provider]
 cluster = "localnet"
 wallet = "~/.config/solana/id.json"
