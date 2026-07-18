@@ -17,6 +17,7 @@
 //! |-------------|-------------------------------------------------------------------|
 //! | [`math`]    | Deterministic PRNG, sigmoid gate, EMA, helpers.                   |
 //! | [`heptalayer`] | Architecture, per-market brain, domain types, decision logic.  |
+//! | [`encoding`] | Canonical byte encoding for cross-crate audit hashing.          |
 //! | [`personality`] | (`personality_composition` feature) Risk-persona composition. |
 //!
 //! This file is index-only: module declarations and re-exports.
@@ -24,6 +25,7 @@
 #![cfg_attr(not(test), deny(missing_debug_implementations))]
 #![forbid(unsafe_code)]
 
+pub mod encoding;
 pub mod heptalayer;
 pub mod math;
 
@@ -32,6 +34,7 @@ pub mod personality;
 
 // Primary public surface — flat re-exports so callers write `katgpt_core::MarketBrain`
 // rather than digging through module paths.
+pub use encoding::canonical_intent_bytes;
 pub use heptalayer::{
     Action, AuditSnapshot, BrainState, Decision, HedgeIntent, HedgeSide, HeptaLayerComposition,
     MarketBrain, MarketPacket, RiskParams, DEFAULT_SEED, HIDDEN_DIM, HISTORY_LEN, INPUT_DIM,
