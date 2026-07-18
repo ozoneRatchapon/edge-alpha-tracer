@@ -57,7 +57,7 @@ use worker::{
 
 use brain::{decision_to_response, request_to_packet};
 use config::EdgeConfig;
-use pipeline::{run_manual_tick, run_single, run_tick};
+use pipeline::{run_manual_tick, run_single, run_tick_streaming};
 use state::{
     audit_view, forget_market, market_detail, reset_cache, snapshot_state, AUDIT_RING_CAPACITY,
 };
@@ -124,7 +124,13 @@ pub async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) 
         }
     };
 
-    match run_tick(&env, &cfg).await {
+    // Streaming path (Path D): consumes the TxLINE SSE body chunk-by-chunk and
+    // evaluates each packet as soon as its event boundary is observed, rather
+    // than buffering the full body before parsing. Lower memory + lower
+    // within-poll latency; the push path (`POST /evaluate`) remains the primary
+    // sub-second channel. Reversible: swap back to `run_tick` to restore the
+    // full-body-buffer model.
+    match run_tick_streaming(&env, &cfg).await {
         Ok(report) => {
             console_log!("scheduled tick complete: {report:?}");
             Ok(())

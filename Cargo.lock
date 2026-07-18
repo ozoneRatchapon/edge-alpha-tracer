@@ -1086,6 +1086,7 @@ name = "edge-worker"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "futures-util",
  "katgpt-core",
  "serde",
  "serde_json",
