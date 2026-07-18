@@ -263,6 +263,86 @@ mod tests {
     }
 
     #[test]
+    fn execute_hedge_fires_and_finalizes_through_execution_layer() {
+        // Closes the "brain never produced EXECUTE_HEDGE" gap (the original
+        // smoke test HOLDed at spread 0.2 vs threshold ~0.2144). This test
+        // exercises the full brain → intent → finalize_intent chain at the
+        // edge-worker layer (everything verifiable without the Workers Env;
+        // the KV/broker dispatch in `execute_intent` remains a wrangler-only
+        // concern by design).
+        reset();
+        // Mirror the proven katgpt-core fixture: gate_floor=0 collapses the
+        // symbolic rule to a pure threshold test, tau_max=0.05 makes the
+        // network very sensitive, and the Aggressive persona further biases
+        // the output layer toward a lower learned threshold.
+        let cfg = EdgeConfig {
+            persona: RiskPersona::Aggressive,
+            risk: RiskParams {
+                gate_floor: 0.0,
+                tau_max: 0.05,
+                ..RiskParams::default()
+            },
+            ..test_cfg(RiskPersona::Aggressive)
+        };
+        // Warm the brain on calm data so the EMA / delta history settle — a
+        // cold brain on a single spike can produce a noisy gate.
+        for _ in 0..32 {
+            let calm = MarketPacket {
+                market_id: "m-spike".into(),
+                txodds_line: 2.00,
+                onchain_line: 2.00,
+                ts_ms: Some(1),
+            };
+            let _ = evaluate_and_build_intent(&calm, &cfg).expect("warmup");
+        }
+        // Now a large mispricing: |2.00 − 2.50| = 0.5, far past any threshold
+        // the sensitive band can produce.
+        let spike = MarketPacket {
+            market_id: "m-spike".into(),
+            txodds_line: 2.00,
+            onchain_line: 2.50,
+            ts_ms: Some(2),
+        };
+        let (decision, mut intent) =
+            evaluate_and_build_intent(&spike, &cfg).expect("spike evaluate");
+
+        // Brain verdict: EXECUTE_HEDGE with a non-zero, capped size.
+        assert!(
+            decision.execute,
+            "expected EXECUTE_HEDGE on spread 0.5, got HOLD (threshold={:.4}, gate={:.4})",
+            decision.threshold, decision.gate
+        );
+        assert!(decision.spread_delta > 0.4);
+        assert!(
+            decision.size > 0.0,
+            "EXECUTE_HEDGE must carry a non-zero size"
+        );
+        // txodds (2.00) < onchain (2.50) ⇒ on-chain outcome is expensive ⇒
+        // hedge sells it: ShortOnchain.
+        assert_eq!(decision.side, katgpt_core::HedgeSide::ShortOnchain);
+
+        // The raw brain-layer intent has no audit_hash yet (the execution
+        // layer fills it). finalize_intent is the pure blake3 step that
+        // `execute_intent` runs before any KV / broker I/O.
+        assert!(intent.intent_id.is_empty());
+        assert!(intent.audit_hash.is_none());
+        assert_eq!(intent.action, katgpt_core::Action::ExecuteHedge);
+
+        crate::execution::finalize_intent(&mut intent);
+
+        // Content-addressing is now complete: eit_-prefixed id, 64-char hex
+        // blake3 digest, and the hash is the suffix of the id (by design).
+        assert!(intent.intent_id.starts_with("eit_"));
+        let hash = intent.audit_hash.as_ref().expect("audit_hash set");
+        assert_eq!(hash.len(), 64, "blake3 hex digest is 64 chars");
+        assert!(
+            intent.intent_id.ends_with(hash),
+            "intent_id must be the digest prefixed with eit_"
+        );
+        reset();
+    }
+
+    #[test]
     fn distinct_markets_get_independent_warm_brains() {
         reset();
         let cfg = test_cfg(RiskPersona::Balanced);
