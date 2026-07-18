@@ -1,0 +1,57 @@
+# Edge-Alpha Tracer — CI
+#
+# Gates every push / PR on:
+#   1. rustfmt (format check, no rewrite)
+#   2. clippy  (workspace-wide, warnings denied)
+#   3. tests   (workspace-wide)
+#   4. wasm32  (edge constraint: katgpt-core + edge-worker compile to wasm)
+#   5. relayer (native binary `relayerd` links and builds)
+#
+# Toolchain pin lives in `rust-toolchain.toml`; this workflow honors it via
+# actions-rust-lang/setup-rust-toolchain@v1 rather than overriding the channel.
+
+name: CI
+
+on:
+  push:
+    branches: [main, develop, "feature/**", "hotfix/**"]
+  pull_request:
+    branches: [main, develop]
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep CI output legible in the Actions log viewer.
+  RUST_BACKTRACE: short
+
+jobs:
+  check:
+    name: fmt + clippy + test + wasm32 + relayer
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        # Caching is built in (wraps Swatinem/rust-cache, keyed on Cargo.lock).
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (warnings denied)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: WASM32 check (edge constraint)
+        # The relayer is a native off-chain service and intentionally excluded
+        # from the wasm target. katgpt-core must compile clean to both native
+        # (for the relayer) and wasm32 (for the edge worker).
+        run: cargo check -p katgpt-core -p edge-worker --target wasm32-unknown-unknown
+
+      - name: Relayer binary build
+        # Prove `relayerd` links and builds (debug is sufficient in CI;
+        # release builds belong to the deploy pipeline).
+        run: cargo build -p relayer --bin relayerd
