@@ -36,6 +36,13 @@ serde_json = "1"
 # Isolated to this crate (not katgpt-core) so the core stays maximally portable.
 blake3 = "1"
 
+# StreamExt for consuming `worker::ByteStream` chunk-by-chunk in the streaming
+# SSE ingestion path (`pipeline::run_tick_streaming`). Already in the dependency
+# tree transitively via `worker`; added directly so the trait is in scope without
+# going through a re-export. `default-features = false` keeps the wasm footprint
+# minimal — only the `std` + `async-await` surface is needed.
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+
 [dev-dependencies]
 # Native-only test helpers; never compiled into the wasm payload.
 serde_json = "1"

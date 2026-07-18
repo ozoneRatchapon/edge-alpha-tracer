@@ -24,7 +24,7 @@
 //! scheduled cron + per-request pushes provide the polling cadence.
 
 use katgpt_core::MarketPacket;
-use worker::{Fetch, Method, Request, Result};
+use worker::{Fetch, Method, Request, Response, Result};
 
 use crate::config::EdgeConfig;
 use crate::types::TxLineFrame;
@@ -66,6 +66,21 @@ impl IngestionBatch {
 /// non-2xx, or the body cannot be read as text. Malformed *frames* inside a
 /// 2xx body are NOT errors — they are counted in [`IngestionBatch::skipped`].
 pub async fn poll_txline(cfg: &EdgeConfig, now_ms: u64) -> Result<IngestionBatch> {
+    let mut resp = fetch_txline_response(cfg).await?;
+    let text = resp.text().await?;
+    Ok(parse_packets_from_text(&text, Some(now_ms)))
+}
+
+/// Open the outbound SSE connection to TxLINE and verify a 2xx status.
+///
+/// Extracted from [`poll_txline`] so the streaming path
+/// ([`crate::pipeline::run_tick_streaming`]) can reuse the exact same request
+/// shape (headers, auth, source hint) without duplicating the construction.
+///
+/// # Errors
+/// Returns a [`worker::Error`] if the request cannot be built or the response
+/// is non-2xx.
+pub async fn fetch_txline_response(cfg: &EdgeConfig) -> Result<Response> {
     // Build the request with SSE-appropriate headers. We construct a
     // `worker::Request` (rather than using `Fetch::Url`) so we can attach the
     // bearer token when the feed requires authentication.
@@ -82,16 +97,14 @@ pub async fn poll_txline(cfg: &EdgeConfig, now_ms: u64) -> Result<IngestionBatch
         }
     }
 
-    let mut resp = Fetch::Request(req).send().await?;
+    let resp = Fetch::Request(req).send().await?;
     let status = resp.status_code();
     if !(200..300).contains(&status) {
         return Err(worker::Error::from(format!(
             "TxLINE poll failed: HTTP {status}"
         )));
     }
-
-    let text = resp.text().await?;
-    Ok(parse_packets_from_text(&text, Some(now_ms)))
+    Ok(resp)
 }
 
 /// Parse a response body into validated packets, trying SSE framing first and
@@ -101,26 +114,33 @@ pub fn parse_packets_from_text(body: &str, default_ts_ms: Option<u64>) -> Ingest
     // First attempt: proper SSE framing (`data:` lines). If the body contained
     // no framed events, fall back to raw NDJSON (one JSON object per line) —
     // some TxLINE regional gateways emit that instead of framed SSE.
+    //
+    // Both branches route through `parse_payload_to_packet` so the batch path
+    // and the streaming path (`StreamingSseParser` consumers) share one
+    // payload→packet mapping.
     let payloads = parse_sse_events(body);
-    let (candidate_count, frames): (usize, Vec<TxLineFrame>) = if payloads.is_empty() {
+    let (candidate_count, payloads): (usize, Vec<String>) = if payloads.is_empty() {
         let count = body
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .count();
-        (count, parse_ndjson(body))
-    } else {
-        let count = payloads.len();
-        let frames = payloads
-            .iter()
-            .filter_map(|payload| serde_json::from_str::<TxLineFrame>(payload).ok())
+        // NDJSON fallback: re-parse each line as a JSON payload string so the
+        // same `parse_payload_to_packet` helper handles both wire shapes.
+        let ndjson_payloads = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
             .collect();
-        (count, frames)
+        (count, ndjson_payloads)
+    } else {
+        (payloads.len(), payloads)
     };
 
-    let mut packets = Vec::with_capacity(frames.len());
-    for frame in frames {
-        if let Some(packet) = normalise_frame(frame, default_ts_ms) {
+    let mut packets = Vec::with_capacity(payloads.len());
+    for payload in &payloads {
+        if let Some(packet) = parse_payload_to_packet(payload, default_ts_ms) {
             packets.push(packet);
         }
     }
@@ -188,15 +208,170 @@ pub fn parse_sse_events(body: &str) -> Vec<String> {
     events
 }
 
-/// Parse raw NDJSON (one JSON object per line) into frames. Blank lines and
-/// parse failures are skipped.
+// ---------------------------------------------------------------------------
+// Streaming SSE parser
+// ---------------------------------------------------------------------------
+
+/// Incremental SSE parser that tolerates chunk boundaries.
+///
+/// The batch path ([`parse_sse_events`]) assumes the full body is available
+/// and splits it on `\n`. The streaming path receives the body in arbitrary
+/// `Vec<u8>` chunks from [`worker::ByteStream`]; an event boundary (`\n\n`)
+/// or any byte of a multi-byte UTF-8 character may fall between chunks.
+///
+/// `StreamingSseParser` accumulates raw bytes in an internal buffer and
+/// dispatches a complete event payload each time a blank line is observed.
+/// Because `\n` (`0x0A`) is a single-byte UTF-8 boundary (never a
+/// continuation byte), a line extracted up to the next `\n` is always valid
+/// UTF-8 if the original stream is.
+///
+/// The state machine mirrors [`parse_sse_events`]: comments (`:` prefix),
+/// `event:`/`id:`/`retry:` fields, and multi-line `data:` payloads (joined
+/// with `\n`) are handled identically. Only `data:` content is surfaced.
+///
+/// Memory is bounded by the size of one event: once a blank line dispatches
+/// the accumulated payload, the buffer is drained up to that point.
+#[derive(Debug, Default)]
+pub struct StreamingSseParser {
+    /// Incomplete bytes not yet terminated by `\n` (partial line buffer).
+    byte_buf: Vec<u8>,
+    /// Accumulated `data:` lines for the in-flight event.
+    event_lines: Vec<String>,
+    /// True once at least one `data:` line has been seen for the in-flight event.
+    have_data: bool,
+}
+
+impl StreamingSseParser {
+    /// Construct an empty parser.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one chunk of bytes and return any event payloads that became
+    /// complete as a result.
+    ///
+    /// Each returned `String` is the joined `data:` payload of one complete
+    /// event (ready for `serde_json::from_str`). The parser retains any
+    /// trailing partial line in its internal buffer for the next chunk.
+    #[must_use]
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.byte_buf.extend_from_slice(chunk);
+        self.drain_complete_payloads()
+    }
+
+    /// Flush any trailing event not terminated by a blank line.
+    ///
+    /// Per the SSE spec, an event is only dispatched on a blank line; many
+    /// real-world servers omit the trailing blank line, so this tolerant
+    /// flush is called when the stream ends. Mirrors the trailing-flush in
+    /// [`parse_sse_events`].
+    ///
+    /// Drains every complete line still in the byte buffer first (in case the
+    /// trailing chunk contained multiple `data:` lines or an unprocessed
+    /// blank-line dispatch), then surfaces any remaining accumulated event.
+    #[must_use]
+    pub fn flush(mut self) -> Vec<String> {
+        let mut out = self.drain_complete_payloads();
+        // If bytes remain (no terminating `\n`), process them as a final
+        // partial line so any trailing `data:` content is accumulated.
+        if !self.byte_buf.is_empty() {
+            let line = take_valid_utf8_line(&mut self.byte_buf);
+            self.process_line(&line, &mut out);
+        }
+        if self.have_data {
+            out.push(self.event_lines.join("\n"));
+        }
+        out
+    }
+
+    /// Pull complete payloads out of `byte_buf` until no `\n` remains.
+    fn drain_complete_payloads(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(nl_pos) = self.byte_buf.iter().position(|&b| b == b'\n') {
+            // Split the buffer at the newline: `line_bytes` is everything
+            // before, the remainder stays in the buffer.
+            let line_bytes: Vec<u8> = self.byte_buf.drain(..=nl_pos).collect();
+            // Strip the trailing `\n` (and `\r` for CRLF normalisation).
+            let mut line_str = String::from_utf8_lossy(&line_bytes).into_owned();
+            if line_str.ends_with('\n') {
+                line_str.pop();
+            }
+            if line_str.ends_with('\r') {
+                line_str.pop();
+            }
+            self.process_line(&line_str, &mut out);
+        }
+        out
+    }
+
+    /// Apply the per-line SSE semantics (same as `parse_sse_events`).
+    fn process_line(&mut self, line: &str, out: &mut Vec<String>) {
+        if line.is_empty() {
+            // Blank line dispatches the accumulated event.
+            if self.have_data {
+                out.push(std::mem::take(&mut self.event_lines).join("\n"));
+                self.have_data = false;
+            }
+            return;
+        }
+
+        // Comment line — ignore entirely.
+        if line.starts_with(':') {
+            return;
+        }
+
+        // Split once on the first ':' into (field, value).
+        let (field, value) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+
+        if field == "data" {
+            self.event_lines.push(value.to_string());
+            self.have_data = true;
+        }
+        // Other fields (event/id/retry) are ignored for data extraction.
+    }
+}
+
+/// Extract the leading bytes of `buf` up to (and including) the first `\n`
+/// as a UTF-8 string with `\r\n` normalised to `\n`. If no `\n` is present,
+/// drains the entire buffer.
+///
+/// Used by [`StreamingSseParser::flush`] for the final partial line.
+fn take_valid_utf8_line(buf: &mut Vec<u8>) -> String {
+    let nl_pos = buf.iter().position(|&b| b == b'\n');
+    let drained: Vec<u8> = match nl_pos {
+        Some(pos) => buf.drain(..=pos).collect(),
+        None => std::mem::take(buf),
+    };
+    let mut s = String::from_utf8_lossy(&drained).into_owned();
+    if s.ends_with('\n') {
+        s.pop();
+    }
+    if s.ends_with('\r') {
+        s.pop();
+    }
+    s
+}
+
+/// Parse one SSE data payload (the joined `data:` lines of a single event)
+/// into a validated [`MarketPacket`], tolerating JSON or validation failures
+/// by returning `None`.
+///
+/// Extracted as a helper so both the batch path
+/// ([`parse_packets_from_text`]) and the streaming path
+/// ([`StreamingSseParser`] consumers) share one payload→packet mapping.
+#[inline]
 #[must_use]
-pub fn parse_ndjson(body: &str) -> Vec<TxLineFrame> {
-    body.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| serde_json::from_str::<TxLineFrame>(line).ok())
-        .collect()
+pub(crate) fn parse_payload_to_packet(
+    payload: &str,
+    default_ts_ms: Option<u64>,
+) -> Option<MarketPacket> {
+    let frame = serde_json::from_str::<TxLineFrame>(payload).ok()?;
+    normalise_frame(frame, default_ts_ms)
 }
 
 /// Validate a frame and convert it into a [`MarketPacket`].
@@ -397,5 +572,170 @@ mod tests {
         // The two `data:` lines of the first event are joined with '\n' per the
         // SSE spec; the second event is a single payload.
         assert_eq!(ev, vec!["hello\nworld".to_string(), "second".to_string()]);
+    }
+
+    // ---- StreamingSseParser ------------------------------------------------
+
+    #[test]
+    fn streaming_parses_single_event_in_one_chunk() {
+        let mut parser = StreamingSseParser::new();
+        let payload = format!("data: {}\n\n", frame_json("m1", 2.0, 2.1));
+        let payloads = parser.push_bytes(payload.as_bytes());
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0], frame_json("m1", 2.0, 2.1));
+        // Nothing left after a clean `\n\n`-terminated event.
+        assert!(parser.flush().is_empty());
+    }
+
+    #[test]
+    fn streaming_parses_event_split_across_chunks_at_arbitrary_byte() {
+        let body = format!("data: {}\n\n", frame_json("m1", 2.0, 2.1));
+        let split = body.len() / 2;
+
+        let mut parser = StreamingSseParser::new();
+        // First half — no complete event yet (no `\n\n` observed).
+        let first = parser.push_bytes(&body.as_bytes()[..split]);
+        assert!(
+            first.is_empty(),
+            "no event should complete on a partial chunk"
+        );
+
+        // Second half — event completes.
+        let second = parser.push_bytes(&body.as_bytes()[split..]);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0], frame_json("m1", 2.0, 2.1));
+    }
+
+    #[test]
+    fn streaming_parses_multiple_events_in_one_chunk() {
+        let body = format!(
+            "data: {}\n\ndata: {}\n\n",
+            frame_json("m1", 2.0, 2.1),
+            frame_json("m2", 3.0, 3.3)
+        );
+        let mut parser = StreamingSseParser::new();
+        let payloads = parser.push_bytes(body.as_bytes());
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0], frame_json("m1", 2.0, 2.1));
+        assert_eq!(payloads[1], frame_json("m2", 3.0, 3.3));
+    }
+
+    #[test]
+    fn streaming_joins_multiline_data_payloads_with_newline() {
+        // Two `data:` lines for one event → joined with '\n' per the SSE spec.
+        let body =
+            "data: {\"market_id\":\"m1\",\ndata: \"txodds_line\":2.0,\"onchain_line\":2.1}\n\n";
+        let mut parser = StreamingSseParser::new();
+        let payloads = parser.push_bytes(body.as_bytes());
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(
+            payloads[0],
+            "{\"market_id\":\"m1\",\n\"txodds_line\":2.0,\"onchain_line\":2.1}"
+        );
+    }
+
+    #[test]
+    fn streaming_ignores_comments_and_unknown_fields() {
+        let body = format!(
+            ": keep-alive comment\nevent: txline\ndata: {}\nid: 42\n\nretry: 1000\n\ndata: {}\n\n",
+            frame_json("m1", 2.0, 2.1),
+            frame_json("m2", 3.0, 3.3),
+        );
+        let mut parser = StreamingSseParser::new();
+        let payloads = parser.push_bytes(body.as_bytes());
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0], frame_json("m1", 2.0, 2.1));
+        assert_eq!(payloads[1], frame_json("m2", 3.0, 3.3));
+    }
+
+    #[test]
+    fn streaming_handles_crlf_line_endings() {
+        let body = format!("data: {}\r\n\r\n", frame_json("m1", 2.0, 2.1));
+        let mut parser = StreamingSseParser::new();
+        let payloads = parser.push_bytes(body.as_bytes());
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0], frame_json("m1", 2.0, 2.1));
+    }
+
+    #[test]
+    fn streaming_flush_surfaces_trailing_event_without_blank_line() {
+        // No terminating `\n\n` — tolerant flush dispatches the in-flight event.
+        let body = format!("data: {}", frame_json("m1", 2.0, 2.1));
+        let mut parser = StreamingSseParser::new();
+        let payloads = parser.push_bytes(body.as_bytes());
+        assert!(payloads.is_empty(), "no blank line → no dispatch yet");
+        let flushed = parser.flush();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0], frame_json("m1", 2.0, 2.1));
+    }
+
+    #[test]
+    fn streaming_flush_returns_empty_for_empty_stream() {
+        let parser = StreamingSseParser::new();
+        assert!(parser.flush().is_empty());
+    }
+
+    #[test]
+    fn streaming_preserves_utf8_market_ids_within_a_line() {
+        // Multi-byte UTF-8 within a line is safe: `\n` (0x0A) is never a UTF-8
+        // continuation byte, so line extraction always lands on a char boundary.
+        let json = r#"{"market_id":"fifa-Über","txodds_line":2.0,"onchain_line":2.1}"#;
+        let body = format!("data: {json}\n\n");
+        let mut parser = StreamingSseParser::new();
+        let payloads = parser.push_bytes(body.as_bytes());
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0], json);
+    }
+
+    #[test]
+    fn streaming_preserves_utf8_split_through_multibyte_char() {
+        // Deliberately split the body through the middle of 'ü' (0xC3 0xBC) to
+        // confirm the byte-buffer strategy never decodes a partial sequence.
+        let json = r#"{"market_id":"fifa-Über","txodds_line":2.0,"onchain_line":2.1}"#;
+        let body = format!("data: {json}\n\n");
+        // Operate on raw bytes so the split can land inside a multi-byte UTF-8
+        // sequence without panicking on `str` slicing (which requires char
+        // boundaries). `body` itself is valid UTF-8; only the CHUNK boundary
+        // is mid-char, which the parser's byte-buffer strategy tolerates.
+        let bytes = body.into_bytes();
+        // All-ASCII prefix, then +1 lands inside 'ü' (between 0xC3 and 0xBC).
+        let prefix = b"data: {\"market_id\":\"fifa-";
+        let split = prefix.len() + 1;
+
+        let mut parser = StreamingSseParser::new();
+        let first = parser.push_bytes(&bytes[..split]);
+        assert!(first.is_empty(), "partial line should not dispatch");
+        let second = parser.push_bytes(&bytes[split..]);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0], json);
+    }
+
+    #[test]
+    fn streaming_split_between_the_two_newlines_of_blank_line() {
+        // `\n\n` split exactly between the two newlines: the event should only
+        // dispatch when the second `\n` arrives.
+        let json = frame_json("m1", 2.0, 2.1);
+        let mut parser = StreamingSseParser::new();
+        let first = parser.push_bytes(format!("data: {json}\n").as_bytes());
+        assert!(first.is_empty(), "one \\n is not a blank line");
+        let second = parser.push_bytes(b"\n");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0], json);
+    }
+
+    #[test]
+    fn streaming_end_to_end_through_parse_payload_to_packet() {
+        // Wire the parser through `parse_payload_to_packet` to confirm the full
+        // streaming → packet path produces validated MarketPackets.
+        let body = format!("data: {}\n\ndata: {{}}\n\n", frame_json("m1", 2.0, 2.1));
+        let mut parser = StreamingSseParser::new();
+        let payloads = parser.push_bytes(body.as_bytes());
+        assert_eq!(payloads.len(), 2);
+
+        let p1 = parse_payload_to_packet(&payloads[0], Some(7)).unwrap();
+        assert_eq!(p1.market_id, "m1");
+        assert_eq!(p1.ts_ms, Some(7));
+        // Second payload is `{}` — missing market_id → None (counted as skipped).
+        assert!(parse_payload_to_packet(&payloads[1], Some(7)).is_none());
     }
 }

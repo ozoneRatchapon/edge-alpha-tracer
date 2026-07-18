@@ -54,7 +54,8 @@ and where the hard scope boundaries sit.
 
 ## Architecture — the 3-layer lifecycle
 
-    [1. INGESTION]   poll_txline / POST body   ->  Vec<MarketPacket>
+    [1. INGESTION]   stream_txline / POST body  ->  Vec<MarketPacket>
+           |         (chunk-by-chunk SSE consumer; backstop batch path retained)
            |
     [2. BRAIN]        HeptaLayer forward pass  ->  (Decision, HedgeIntent)
            |          (synchronous, cache-bound)
@@ -62,10 +63,14 @@ and where the hard scope boundaries sit.
                     KV audit + relayer dispatch (async)
 
 ### Layer 1 — Ingestion (`edge-worker/src/ingestion.rs`)
-Polls the TxLINE endpoint once per scheduled tick (`Accept: text/event-stream`),
-tolerantly parsing either framed SSE (`data:` lines, multi-line joined) or raw
-NDJSON, and validating frames into `MarketPacket`s. The parsing logic is pure
-and unit-tested; only `poll_txline` touches the network.
+The scheduled handler consumes the TxLINE SSE response **chunk-by-chunk** via
+`worker::ByteStream` (`run_tick_streaming`), parsing and validating each event
+as soon as its blank-line boundary is observed — rather than buffering the full
+body with `resp.text()` before parsing. `StreamingSseParser` is a pure,
+unit-tested incremental SSE parser that tolerates chunk boundaries (including
+splits inside multi-byte UTF-8). The legacy batch path (`poll_txline` /
+`run_tick`) is retained as the testable baseline; `POST /evaluate` pushes bypass
+Layer 1 entirely and feed a single packet straight to the brain.
 
 ### Layer 2 — Brain (`katgpt-core`, adapter in `edge-worker/src/brain.rs`)
 A 7-layer gated MLP (`HeptaLayerComposition`, widths `[5,8,8,8,8,8,8,2]`) runs a
@@ -112,7 +117,7 @@ digest at verify time without depending on the Worker runtime.
     │       ├── ingestion.rs    Layer 1: TxLINE SSE/NDJSON poll + parse
     │       ├── brain.rs        Layer 2 adapter: config + cache -> katgpt eval
     │       ├── execution.rs    Layer 3: blake3 audit, KV trail, relayer POST
-    │       ├── pipeline.rs     orchestrator (run_tick / run_single / run_manual)
+    │       ├── pipeline.rs     orchestrator (run_tick / run_tick_streaming / run_single / run_manual)
     │       ├── state.rs        single-threaded in-isolate memory cache + audit ring
     │       └── types.rs        transport DTOs (HTTP envelopes, SSE frames)
     └── relayer/                off-chain signer/submitter for EXECUTE_HEDGE intents
@@ -152,7 +157,7 @@ Every file is under 1024 lines. `lib.rs` files are index-only.
     # Native: check + clippy + tests
     cargo check --workspace
     cargo clippy --workspace --all-targets
-    cargo test --workspace                       # 157 tests across three crates
+    cargo test --workspace                       # 169 tests across three crates
 
     # The hard constraint: strict Wasm edge compilation.
     # The relayer is a native off-chain service (axum, tokio, solana-client)
