@@ -154,8 +154,12 @@ Every file is under 1024 lines. `lib.rs` files are index-only.
     cargo clippy --workspace --all-targets
     cargo test --workspace                       # 157 tests across three crates
 
-    # The hard constraint: strict Wasm edge compilation
-    cargo check --workspace --target wasm32-unknown-unknown
+    # The hard constraint: strict Wasm edge compilation.
+    # The relayer is a native off-chain service (axum, tokio, solana-client)
+    # and intentionally excluded from the wasm target — including it via
+    # `--workspace` fails on `getrandom`'s lack of wasm32-unknown-unknown
+    # support. Only the two edge crates compile to wasm.
+    cargo check -p katgpt-core -p edge-worker --target wasm32-unknown-unknown
 
     # Local Worker dev / deploy (needs wrangler + worker-build)
     npx wrangler dev
