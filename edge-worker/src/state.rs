@@ -171,7 +171,9 @@ impl MemoryCache {
         })
     }
 
-    /// Drop a market from the cache (used by tests and an explicit `/reset`).
+    /// Drop a market from the cache. Returns `true` when it existed, `false`
+    /// otherwise. Used by `DELETE /state/:market_id` (via [`forget_market`])
+    /// and by tests. The durable `EDGE_AUDIT` KV trail is NOT touched.
     pub fn forget(&mut self, market_id: &str) -> bool {
         self.markets.remove(market_id).is_some()
     }
@@ -351,6 +353,15 @@ pub fn audit_view(limit: usize, market: Option<&str>) -> AuditResponse {
 /// Convenience: wipe the cache. Used by `/reset` and by tests.
 pub fn reset_cache() {
     with_cache(MemoryCache::reset);
+}
+
+/// Convenience: drop a single market from the cache for
+/// `DELETE /state/:market_id`. Returns `true` when the market was cached
+/// (→ 200), `false` when it was not (→ 404). The durable `EDGE_AUDIT` KV
+/// trail is NOT touched — this is an operator-only in-isolate eviction.
+#[must_use]
+pub fn forget_market(market_id: &str) -> bool {
+    with_cache(|cache| cache.forget(market_id))
 }
 
 #[cfg(test)]

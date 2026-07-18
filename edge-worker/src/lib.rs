@@ -13,6 +13,7 @@
 //! | GET    | `/`          | Build/version info.                                   |
 //! | GET    | `/state`     | Read-only snapshot of every cached market.            |
 //! | GET    | `/state/:id` | Single-market detail (cached verdict + brain state).  |
+//! | DELETE | `/state/:id` | Admin: drop one market from the in-isolate cache.     |
 //! | GET    | `/audit`     | Recent audit ring (optional `?market=` / `?limit=`).  |
 //! | POST   | `/evaluate`  | **Push path** — one packet → Brain → Execution.       |
 //! | POST   | `/tick`      | Manual trigger (optional inline packets).             |
@@ -26,10 +27,12 @@
 // This crate compiles to a wasm payload consumed only by the workers-rs JS shim;
 // it has no downstream Rust consumer. Several `pub` helpers on the layer modules
 // (`evaluate_packet`, `IngestionBatch::{is_empty,total}`, `TickReport::merged`,
-// the `MemoryCache` inspection methods, …) are operator-facing / integration-test
-// API that are exercised by the `tests/` suite and reserved for future HTTP
-// routes rather than by in-crate callers. They are intentionally retained, so we
-// silence the otherwise-noisy dead-code lint instead of deleting real API.
+// the `MemoryCache` inspection methods, …) are exercised only by the inline
+// `#[cfg(test)]` modules (the `tests/` directory is empty) and reserved for
+// future HTTP routes rather than by in-crate callers. They are intentionally
+// retained, so we silence the otherwise-noisy dead-code lint instead of
+// deleting real API. Note: `MemoryCache::forget` + the `forget_market`
+// accessor are now wired to `DELETE /state/:market_id` (no longer dead).
 #![allow(dead_code)]
 // The `#[event(scheduled)]` macro expands to a runtime callback that drops the
 // `Result` returned by our handler (the V8 scheduled hook ignores it); the
@@ -55,7 +58,9 @@ use worker::{
 use brain::{decision_to_response, request_to_packet};
 use config::EdgeConfig;
 use pipeline::{run_manual_tick, run_single, run_tick};
-use state::{audit_view, market_detail, reset_cache, snapshot_state, AUDIT_RING_CAPACITY};
+use state::{
+    audit_view, forget_market, market_detail, reset_cache, snapshot_state, AUDIT_RING_CAPACITY,
+};
 use types::{Envelope, EvaluateRequest, TickRequest};
 
 /// Edge-Alpha Tracer crate name, surfaced by the `GET /` info endpoint.
@@ -161,6 +166,13 @@ async fn route(req: &mut Request, env: &Env, ts: u64) -> Result<Response> {
         // fires when there is a non-empty `/state/...` tail (see
         // [`handle_state_market`] for the empty-tail 400 case).
         p if method == Method::Get && p.starts_with("/state/") => handle_state_market(p, ts),
+
+        // `DELETE /state/:market_id` — operator-only in-isolate eviction of a
+        // single market's warm brain + last verdict. The durable `EDGE_AUDIT`
+        // KV trail is intentionally NOT touched (forgets the live state, not
+        // the history). Mirrors the GET arm's prefix match so the same
+        // [`state_market_id`] extractor handles both verbs.
+        p if method == Method::Delete && p.starts_with("/state/") => handle_delete_market(p, ts),
 
         "/audit" if method == Method::Get => {
             // Read-only audit trail. `?limit=` caps the page (default 50, hard
@@ -268,19 +280,44 @@ fn is_known_path(path: &str) -> bool {
     KNOWN_PATHS.contains(&path) || path.starts_with("/state/")
 }
 
-/// `GET /state/:market_id` — extract the market id from the path tail and
-/// surface the cached detail view, or a 404/400 envelope when the market is
-/// unknown or the id segment is empty.
+/// Strip the `/state/` prefix from `path` and return the market id tail, or
+/// `None` when the tail is empty (the bare `/state/` case). Shared by both
+/// [`handle_state_market`] (GET) and [`handle_delete_market`] (DELETE) so the
+/// empty-tail 400 behaviour stays identical across verbs.
+///
+/// The route guards guarantee `starts_with("/state/")`, so the `unwrap_or`
+/// fallback never actually fires — it exists only to satisfy the type system.
+#[must_use]
+fn state_market_id(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/state/").unwrap_or("");
+    (!id.is_empty()).then_some(id)
+}
+
+/// `GET /state/:market_id` — surface the cached detail view, or a 404/400
+/// envelope when the market is unknown or the id segment is empty.
 fn handle_state_market(path: &str, ts: u64) -> Result<Response> {
-    // The route guard guarantees `starts_with("/state/")`, so this strip is
-    // always `Some`; the empty-segment check covers the bare `/state/` case.
-    let market_id = path.strip_prefix("/state/").unwrap_or("");
-    if market_id.is_empty() {
-        return envelope_err("missing market_id in path", 400, ts);
-    }
+    let market_id = match state_market_id(path) {
+        Some(id) => id,
+        None => return envelope_err("missing market_id in path", 400, ts),
+    };
     match market_detail(market_id) {
         Some(view) => envelope_ok(view, ts),
         None => envelope_err(format!("market `{market_id}` not found"), 404, ts),
+    }
+}
+
+/// `DELETE /state/:market_id` — drop a single market's warm brain + last
+/// verdict from the in-isolate cache. Returns 200 with the forgotten id on
+/// success, 404 when the market was not cached, 400 on an empty id. The
+/// durable `EDGE_AUDIT` KV trail is intentionally NOT touched.
+fn handle_delete_market(path: &str, ts: u64) -> Result<Response> {
+    let market_id = match state_market_id(path) {
+        Some(id) => id,
+        None => return envelope_err("missing market_id in path", 400, ts),
+    };
+    match forget_market(market_id) {
+        true => envelope_ok(serde_json::json!({ "forgotten": market_id }), ts),
+        false => envelope_err(format!("market `{market_id}` not found"), 404, ts),
     }
 }
 
@@ -364,6 +401,20 @@ mod tests {
             "prefix guard requires the trailing slash"
         );
         assert!(!is_known_path(""));
+    }
+
+    #[test]
+    fn state_market_id_extracts_nonempty_tail() {
+        assert_eq!(state_market_id("/state/m1"), Some("m1"));
+        assert_eq!(state_market_id("/state/br-arg"), Some("br-arg"));
+        // Multi-segment tails are returned verbatim — no further splitting.
+        assert_eq!(state_market_id("/state/a/b"), Some("a/b"));
+    }
+
+    #[test]
+    fn state_market_id_rejects_empty_tail() {
+        // Bare `/state/` → None (route layer maps this to a 400).
+        assert_eq!(state_market_id("/state/"), None);
     }
 
     #[test]
