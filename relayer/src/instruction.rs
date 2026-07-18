@@ -1,10 +1,13 @@
 //! Map a verified [`HedgeIntent`] onto a Solana [`Instruction`].
 //!
-//! The on-chain hedge program does not exist yet (no IDL, no deployed address),
-//! so the discriminator + args layout defined here are a **documented
-//! placeholder** — reversible in their entirety without touching any other
-//! relayer module. The contract this module *does* commit to, and which the
-//! rest of the crate depends on, is narrower:
+//! The on-chain hedge program is not deployed yet (no IDL, no address), so the
+//! **program address** and **account layout** defined here are a documented
+//! placeholder — reversible without touching any other relayer module. The
+//! **instruction discriminator**, however, is now the real Anchor convention
+//! for the `execute_hedge` method (see [`HEDGE_DISCRIMINATOR`]), so the relayer
+//! is wire-compatible with a future Anchor program the moment one is deployed.
+//! The contract this module *does* commit to, and which the rest of the crate
+//! depends on, is narrower:
 //!
 //! 1. [`build_instruction`] is pure: same intent + relayer pubkey ⇒ identical
 //!    instruction bytes. This lets the relayer unit-test the signing path
@@ -15,16 +18,17 @@
 //! 3. The relayer's own pubkey is the only signer in the account list; the
 //!    relayer never signs on behalf of any other identity.
 //!
-//! ## Placeholder discriminator
+//! ## Instruction discriminator
 //!
-//! A real Anchor program would prefix its instruction data with the first 8
-//! bytes of `sha256("global:<ix-name>")`. Until an IDL exists we use a fixed
-//! 8-byte literal derived from a stable label, so:
+//! Anchor prefixes instruction data with the first 8 bytes of
+//! `sha256("global:<ix-name>")`. [`HEDGE_DISCRIMINATOR`] holds exactly that for
+//! the `execute_hedge` method, so:
 //!
 //! - it is greppable in transaction inspectors;
-//! - it is distinct from any Anchor-derived discriminator (so this scaffold's
-//!   instructions cannot be confused with a real program's);
-//! - swapping it for an Anchor discriminator is a one-line change.
+//! - it matches the bytes a real Anchor `execute_hedge` handler will expect,
+//!   so deploying that program needs no relayer change beyond the program id;
+//! - a unit test recomputes it from the method name, so the literal cannot
+//!   silently drift from the convention.
 //!
 //! ## Placeholder accounts
 //!
@@ -49,13 +53,15 @@ use solana_program::{
 
 use crate::types::{RelayerError, RelayerResult};
 
-/// Placeholder 8-byte instruction discriminator.
+/// Anchor instruction discriminator for the `execute_hedge` method.
 ///
-/// See the module docs for the replacement contract. The value is the first
-/// eight bytes of the ASCII label `EAT-HEDGE` (Edge-Alpha Tracer hedge) —
-/// deliberately non-Anchor so it cannot collide with a real program's
-/// discriminator until the operator explicitly swaps this constant.
-pub const HEDGE_DISCRIMINATOR: [u8; 8] = *b"EAT-HEDG";
+/// The first 8 bytes of `sha256("global:execute_hedge")` — the exact prefix a
+/// real Anchor program's `execute_hedge` handler will dispatch on, so the
+/// relayer is wire-compatible with such a program the moment it is deployed.
+/// Only `intent.target_program_id` still needs to point at the real address.
+/// The value is recomputed from the method name by
+/// `discriminator_matches_anchor_convention` so it cannot silently drift.
+pub const HEDGE_DISCRIMINATOR: [u8; 8] = [0x36, 0x47, 0x69, 0xe9, 0x2a, 0x97, 0x9a, 0x6e];
 
 /// Serialize an intent into the placeholder on-chain args layout.
 ///
@@ -269,11 +275,23 @@ mod tests {
 
     #[test]
     fn data_starts_with_the_discriminator() {
-        // The on-line program dispatches on the first 8 bytes; this locks the
-        // prefix so a future swap is a visible one-line change.
+        // The on-chain program dispatches on the first 8 bytes; this locks the
+        // prefix so a future swap is a visible change.
         let ix = build_instruction(&valid_intent(), &relayer_pk()).expect("build");
         assert_eq!(&ix.data[..HEDGE_DISCRIMINATOR.len()], &HEDGE_DISCRIMINATOR);
-        assert_eq!(HEDGE_DISCRIMINATOR, *b"EAT-HEDG");
+    }
+
+    #[test]
+    fn discriminator_matches_anchor_convention() {
+        // Anchor derives an instruction discriminator as the first 8 bytes of
+        // sha256("global:<ix_name>"). Recompute it from the method name so the
+        // literal above can never silently drift from the convention — and so a
+        // reviewer can verify it against an IDL by running this test.
+        use solana_program::hash::hash;
+        let derived: [u8; 8] = hash(b"global:execute_hedge").to_bytes()[..8]
+            .try_into()
+            .expect("first 8 bytes");
+        assert_eq!(HEDGE_DISCRIMINATOR, derived);
     }
 
     #[test]

@@ -278,11 +278,14 @@ liveness-only mode, `/readyz` returns 503, and `/intent` refuses traffic until
 the operator fixes the keypair. Error messages are sanitized so the secret
 bytes never appear in logs or HTTP responses.
 
-**On-chain target (placeholder).** The instruction discriminator (`EAT-HEDG`)
-and Borsh args layout in `instruction.rs` are a documented placeholder: there
-is no deployed hedge program yet, so the relayer builds against whatever
-`target_program_id` the intent carries. Swapping in a real Anchor program's
-discriminator is a one-constant change; the rest of the crate is agnostic.
+**On-chain target (partial placeholder).** The instruction discriminator in
+`instruction.rs` is the real Anchor convention for `execute_hedge` — the first
+8 bytes of `sha256("global:execute_hedge")` — so the relayer is wire-compatible
+with a future Anchor program the moment one is deployed. What is still
+placeholder is the program address (no hedge program is deployed yet): the
+relayer builds against whatever `target_program_id` the intent carries, and the
+Borsh args layout may be refined (e.g. `size` as `u64` quanta) once the IDL
+exists. The rest of the crate is agnostic to both.
 
 **Run.**
 
