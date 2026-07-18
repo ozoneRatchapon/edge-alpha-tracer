@@ -7,14 +7,16 @@
 //!
 //! ## Routes
 //!
-//! | Method | Path       | Layer exercise                                  |
-//! |--------|------------|-------------------------------------------------|
-//! | GET    | `/health`  | Liveness probe (no pipeline work).              |
-//! | GET    | `/`        | Build/version info.                             |
-//! | GET    | `/state`   | Read-only view of the in-isolate memory cache.  |
-//! | POST   | `/evaluate`| **Push path** — one packet → Brain → Execution. |
-//! | POST   | `/tick`    | Manual trigger (optional inline packets).       |
-//! | POST   | `/reset`   | Admin: wipe the in-memory cache.                |
+//! | Method | Path         | Layer exercise                                        |
+//! |--------|--------------|-------------------------------------------------------|
+//! | GET    | `/health`    | Liveness probe (no pipeline work).                    |
+//! | GET    | `/`          | Build/version info.                                   |
+//! | GET    | `/state`     | Read-only snapshot of every cached market.            |
+//! | GET    | `/state/:id` | Single-market detail (cached verdict + brain state).  |
+//! | GET    | `/audit`     | Recent audit ring (optional `?market=` / `?limit=`).  |
+//! | POST   | `/evaluate`  | **Push path** — one packet → Brain → Execution.       |
+//! | POST   | `/tick`      | Manual trigger (optional inline packets).             |
+//! | POST   | `/reset`     | Admin: wipe the in-memory cache.                      |
 //!
 //! The `#[event(scheduled)]` handler drives the asynchronous-poll backstop via
 //! [`pipeline::run_tick`]; the sub-second latency advantage comes from the
@@ -44,7 +46,7 @@ mod pipeline;
 mod state;
 mod types;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use worker::{
     console_error, console_log, Context, Date, Env, Method, Request, Response, Result,
     ScheduleContext, ScheduledEvent,
@@ -53,7 +55,7 @@ use worker::{
 use brain::{decision_to_response, request_to_packet};
 use config::EdgeConfig;
 use pipeline::{run_manual_tick, run_single, run_tick};
-use state::{reset_cache, snapshot_state};
+use state::{audit_view, market_detail, reset_cache, snapshot_state, AUDIT_RING_CAPACITY};
 use types::{Envelope, EvaluateRequest, TickRequest};
 
 /// Edge-Alpha Tracer crate name, surfaced by the `GET /` info endpoint.
@@ -61,9 +63,19 @@ const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 /// Edge-Alpha Tracer crate version, surfaced by the `GET /` info endpoint.
 const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Known-route set, used to distinguish 404 (unknown path) from 405 (known path,
-/// wrong method) in the catch-all arm.
-const KNOWN_PATHS: &[&str] = &["/", "/health", "/state", "/evaluate", "/tick", "/reset"];
+/// Top-level routes surfaced by `GET /` for discovery. Path-parameter routes
+/// (e.g. `/state/:market_id`) are documented in the route table above and
+/// matched prefix-aware by [`is_known_path`], so they intentionally do not
+/// appear in this flat list.
+const KNOWN_PATHS: &[&str] = &[
+    "/",
+    "/health",
+    "/state",
+    "/audit",
+    "/evaluate",
+    "/tick",
+    "/reset",
+];
 
 // ---------------------------------------------------------------------------
 // Event handlers
@@ -143,6 +155,26 @@ async fn route(req: &mut Request, env: &Env, ts: u64) -> Result<Response> {
             envelope_ok(view, ts)
         }
 
+        // Single-market detail: `/state/<market_id>`. Matched by prefix because
+        // the market id is a path parameter, not a static route. The exact
+        // `"/state"` arm above handles the bare aggregate view; this arm only
+        // fires when there is a non-empty `/state/...` tail (see
+        // [`handle_state_market`] for the empty-tail 400 case).
+        p if method == Method::Get && p.starts_with("/state/") => handle_state_market(p, ts),
+
+        "/audit" if method == Method::Get => {
+            // Read-only audit trail. `?limit=` caps the page (default 50, hard
+            // ceiling at the ring capacity); `?market=` filters to one market.
+            // A malformed query (e.g. `?limit=abc`) is a client error → 400.
+            let query: AuditQuery = match req.query() {
+                Ok(q) => q,
+                Err(e) => return envelope_err(format!("invalid query: {e}"), 400, ts),
+            };
+            let limit = query.effective_limit();
+            let resp = audit_view(limit, query.market.as_deref());
+            envelope_ok(resp, ts)
+        }
+
         "/evaluate" if method == Method::Post => {
             // --- Push path: the lowest-latency route in the system. ---
             // Layer 1 is bypassed (the caller IS the feeder); the packet goes
@@ -182,7 +214,9 @@ async fn route(req: &mut Request, env: &Env, ts: u64) -> Result<Response> {
         _ => {
             // Distinguish "I don't know this path" (404) from "wrong verb"
             // (405) so clients can tell a typo from a protocol mismatch.
-            let known = KNOWN_PATHS.contains(&path.as_str());
+            // Prefix-aware so `/state/<market_id>` counts as a known path
+            // (→ 405 on a wrong verb) rather than a 404.
+            let known = is_known_path(&path);
             let status = if known { 405 } else { 404 };
             envelope_err(
                 format!("{} {} not routed", method.as_ref(), path),
@@ -221,6 +255,67 @@ fn info_payload() -> serde_json::Value {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Route helpers (path-parameter extraction + query parsing)
+// ---------------------------------------------------------------------------
+
+/// Whether `path` corresponds to a route we serve (exact or by prefix), used by
+/// the catch-all to distinguish 404 (unknown path) from 405 (known path, wrong
+/// method). Prefix-aware so `/state/<market_id>` counts as known even though it
+/// is not in the flat [`KNOWN_PATHS`] list.
+#[must_use]
+fn is_known_path(path: &str) -> bool {
+    KNOWN_PATHS.contains(&path) || path.starts_with("/state/")
+}
+
+/// `GET /state/:market_id` — extract the market id from the path tail and
+/// surface the cached detail view, or a 404/400 envelope when the market is
+/// unknown or the id segment is empty.
+fn handle_state_market(path: &str, ts: u64) -> Result<Response> {
+    // The route guard guarantees `starts_with("/state/")`, so this strip is
+    // always `Some`; the empty-segment check covers the bare `/state/` case.
+    let market_id = path.strip_prefix("/state/").unwrap_or("");
+    if market_id.is_empty() {
+        return envelope_err("missing market_id in path", 400, ts);
+    }
+    match market_detail(market_id) {
+        Some(view) => envelope_ok(view, ts),
+        None => envelope_err(format!("market `{market_id}` not found"), 404, ts),
+    }
+}
+
+/// Query parameters for `GET /audit`, deserialized from the URL via
+/// `serde_urlencoded` (through `worker::Request::query`).
+///
+/// - `limit` — optional cap on returned entries. Clamped to
+///   `[0, AUDIT_RING_CAPACITY]` by [`effective_limit`](Self::effective_limit);
+///   defaults to [`DEFAULT_LIMIT`](Self::DEFAULT_LIMIT) when absent.
+/// - `market` — optional market id filter; when set, only entries for that
+///   market are returned.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+struct AuditQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    market: Option<String>,
+}
+
+impl AuditQuery {
+    /// Default page size for `GET /audit` when `limit` is omitted.
+    const DEFAULT_LIMIT: usize = 50;
+
+    /// Resolve the effective limit: fall back to the default, then cap at the
+    /// ring capacity so a huge `?limit=` can never clone more than the ring
+    /// holds anyway.
+    #[must_use]
+    fn effective_limit(&self) -> usize {
+        match self.limit {
+            Some(n) => n.min(AUDIT_RING_CAPACITY),
+            None => Self::DEFAULT_LIMIT,
+        }
+    }
+}
+
 /// Single source of edge-side wall-clock time (milliseconds since Unix epoch).
 ///
 /// Funnelled through here so every layer agrees on one tick timestamp and so
@@ -231,4 +326,79 @@ fn info_payload() -> serde_json::Value {
 #[must_use]
 pub(crate) fn now_ms() -> u64 {
     Date::now().as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_known_path_matches_exact_routes() {
+        for known in [
+            "/",
+            "/health",
+            "/state",
+            "/audit",
+            "/evaluate",
+            "/tick",
+            "/reset",
+        ] {
+            assert!(is_known_path(known), "{known} should be known");
+        }
+    }
+
+    #[test]
+    fn is_known_path_matches_state_market_prefix() {
+        assert!(is_known_path("/state/m1"));
+        assert!(is_known_path("/state/br-arg"));
+        // The bare trailing slash also matches the prefix; the route layer
+        // separately turns the empty market_id into a 400.
+        assert!(is_known_path("/state/"));
+    }
+
+    #[test]
+    fn is_known_path_rejects_unknown_and_lookalikes() {
+        assert!(!is_known_path("/unknown"));
+        assert!(
+            !is_known_path("/stateextra"),
+            "prefix guard requires the trailing slash"
+        );
+        assert!(!is_known_path(""));
+    }
+
+    #[test]
+    fn effective_limit_defaults_to_50() {
+        assert_eq!(
+            AuditQuery::default().effective_limit(),
+            AuditQuery::DEFAULT_LIMIT
+        );
+        assert_eq!(AuditQuery::default().effective_limit(), 50);
+    }
+
+    #[test]
+    fn effective_limit_passes_through_small_explicit_value() {
+        let q = AuditQuery {
+            limit: Some(10),
+            market: None,
+        };
+        assert_eq!(q.effective_limit(), 10);
+    }
+
+    #[test]
+    fn effective_limit_caps_at_ring_capacity() {
+        let q = AuditQuery {
+            limit: Some(100_000),
+            market: None,
+        };
+        assert_eq!(q.effective_limit(), AUDIT_RING_CAPACITY);
+    }
+
+    #[test]
+    fn effective_limit_allows_zero() {
+        let q = AuditQuery {
+            limit: Some(0),
+            market: None,
+        };
+        assert_eq!(q.effective_limit(), 0);
+    }
 }

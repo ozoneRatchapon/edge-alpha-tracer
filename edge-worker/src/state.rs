@@ -28,7 +28,8 @@ use katgpt_core::{
     Action, AuditSnapshot, Decision, HeptaLayerComposition, MarketBrain, RiskPersona,
 };
 
-use crate::types::{MarketStateView, StateResponse};
+use crate::brain::hedge_side_label;
+use crate::types::{AuditEntry, AuditResponse, MarketDetailView, MarketStateView, StateResponse};
 
 /// Maximum number of audit snapshots retained in the in-memory ring. The
 /// durable copy lives in the `EDGE_AUDIT` KV namespace; the ring exists so a
@@ -126,6 +127,50 @@ impl MemoryCache {
         self.markets.get(market_id)
     }
 
+    /// Build a single-market detail view for `GET /state/:market_id`. Richer
+    /// than a [`state_view`](Self::state_view) list row: it expands the cached
+    /// [`Decision`] into its full side / size / spread-delta fields.
+    ///
+    /// Returns `None` when the market has never been touched in this isolate.
+    /// When the brain is warm but no verdict has been cached yet (possible only
+    /// via direct mutation in tests), the numeric decision fields surface as
+    /// `0.0` and `last_side` as `"NONE"` so an operator can distinguish a cold
+    /// brain from an explicit `HOLD`.
+    #[must_use]
+    pub fn market_detail(&self, market_id: &str) -> Option<MarketDetailView> {
+        let entry = self.markets.get(market_id)?;
+        let state = entry.brain.state();
+
+        // Fold the optional cached decision into the detail view fields. The
+        // tuple destructuring keeps the `MarketDetailView` construction flat
+        // rather than branching the whole struct literal.
+        let (spread_delta, threshold, gate, side, size, execute) =
+            match entry.last_decision.as_ref() {
+                Some(d) => (
+                    d.spread_delta,
+                    d.threshold,
+                    d.gate,
+                    hedge_side_label(d.side),
+                    d.size,
+                    d.execute,
+                ),
+                None => (0.0, 0.0, 0.0, "NONE", 0.0, false),
+            };
+
+        Some(MarketDetailView {
+            market_id: market_id.to_string(),
+            tick_count: state.tick_count,
+            ema_delta: state.ema_delta,
+            last_action: entry.action_label().to_string(),
+            last_spread_delta: spread_delta,
+            last_threshold: threshold,
+            last_gate: gate,
+            last_side: side.to_string(),
+            last_size: size,
+            execute,
+        })
+    }
+
     /// Drop a market from the cache (used by tests and an explicit `/reset`).
     pub fn forget(&mut self, market_id: &str) -> bool {
         self.markets.remove(market_id).is_some()
@@ -160,6 +205,41 @@ impl MemoryCache {
             .into_iter()
             .rev()
             .collect()
+    }
+
+    /// Return up to `n` most-recent audit snapshots, optionally restricted to a
+    /// single `market_id`. Newest last. The second element of the tuple is the
+    /// total number of ring entries matching `market` *before* the `n` cap was
+    /// applied, so a caller can distinguish a short page from a small ring.
+    ///
+    /// When `market` is `None` the result is identical to
+    /// [`audit_recent`](Self::audit_recent) (with the `available` count equal
+    /// to the full ring length).
+    #[must_use]
+    pub fn audit_recent_filtered(
+        &self,
+        n: usize,
+        market: Option<&str>,
+    ) -> (Vec<AuditSnapshot>, usize) {
+        // Walk newest→oldest so the filter can short-circuit at the cap, then
+        // reverse to restore the oldest→newest ordering the rest of the crate
+        // (and `/audit`) expects.
+        let mut matched: Vec<AuditSnapshot> = self
+            .audit_ring
+            .iter()
+            .rev()
+            .filter(|s| market.map_or(true, |m| s.market_id == m))
+            .take(n)
+            .cloned()
+            .collect();
+        matched.reverse();
+
+        let available = match market {
+            Some(m) => self.audit_ring.iter().filter(|s| s.market_id == m).count(),
+            None => self.audit_ring.len(),
+        };
+
+        (matched, available)
     }
 
     /// Build the `/state` response view from the current cache. Markets are
@@ -227,6 +307,45 @@ pub fn snapshot_state() -> StateResponse {
     // `&mut`; a thin closure bridges the two so the fn-pointer receiver
     // types line up.
     with_cache(|cache| cache.state_view())
+}
+
+/// Convenience: single-market detail view for `GET /state/:market_id`. Returns
+/// `None` when the market has never been touched in this isolate; the route
+/// layer maps that to a 404 envelope.
+#[must_use]
+pub fn market_detail(market_id: &str) -> Option<MarketDetailView> {
+    with_cache(|cache| cache.market_detail(market_id))
+}
+
+/// Convenience: build the `GET /audit` response with an optional per-market
+/// filter. `limit` is clamped by the caller (the route); this accessor trusts
+/// the value it is given.
+#[must_use]
+pub fn audit_view(limit: usize, market: Option<&str>) -> AuditResponse {
+    let (snapshots, available) = with_cache(|cache| cache.audit_recent_filtered(limit, market));
+    let returned = snapshots.len();
+    // Flatten domain `AuditSnapshot` → transport `AuditEntry` so the HTTP layer
+    // carries only string-typed action labels, consistent with `DispatchOutcome`.
+    let entries = snapshots
+        .into_iter()
+        .map(|s| AuditEntry {
+            intent_id: s.intent_id,
+            market_id: s.market_id,
+            action: s.action.as_str().to_string(),
+            spread_delta: s.spread_delta,
+            threshold: s.threshold,
+            gate: s.gate,
+            ts_ms: s.ts_ms,
+            audit_hash: s.audit_hash,
+        })
+        .collect();
+    AuditResponse {
+        entries,
+        returned,
+        available,
+        limit,
+        market: market.map(str::to_string),
+    }
 }
 
 /// Convenience: wipe the cache. Used by `/reset` and by tests.
@@ -438,6 +557,154 @@ mod tests {
         });
         let count = with_cache(|c| c.market_count());
         assert_eq!(count, 1);
+        reset_cache();
+    }
+
+    #[test]
+    fn market_detail_returns_none_for_unknown_market() {
+        let cache = fresh_cache();
+        assert!(cache.market_detail("never-seen").is_none());
+    }
+
+    #[test]
+    fn market_detail_reports_brain_state_and_last_decision() {
+        let mut cache = fresh_cache();
+        let persona = RiskPersona::Aggressive;
+        let params = persona.params();
+
+        // Warm the brain and cache the resulting decision so `market_detail`
+        // has something richer than defaults to surface.
+        let decision = {
+            let e = cache.market_or_create("br-arg", persona);
+            let d = e.brain.evaluate(&packet(2.0, 2.3), &params);
+            e.last_decision = Some(d.clone());
+            d
+        };
+
+        let view = cache.market_detail("br-arg").expect("market exists");
+        assert_eq!(view.market_id, "br-arg");
+        assert_eq!(view.tick_count, 1);
+        assert!((view.ema_delta - 0.0).abs() >= 0.0); // sanity: field present
+        assert!((view.last_spread_delta - decision.spread_delta).abs() < 1e-12);
+        assert!((view.last_threshold - decision.threshold).abs() < 1e-12);
+        assert!((view.last_gate - decision.gate).abs() < 1e-12);
+        assert_eq!(view.last_side, hedge_side_label(decision.side));
+        assert!((view.last_size - decision.size).abs() < 1e-12);
+        assert_eq!(view.execute, decision.execute);
+        assert_eq!(
+            view.last_action,
+            if decision.execute {
+                "EXECUTE_HEDGE"
+            } else {
+                "HOLD"
+            }
+        );
+    }
+
+    #[test]
+    fn market_detail_without_cached_decision_reports_defaults() {
+        let mut cache = fresh_cache();
+        // Touch the market (warm the brain) but never set last_decision.
+        {
+            let _ = cache.market_or_create("cold", RiskPersona::Balanced);
+        }
+        let view = cache.market_detail("cold").expect("market exists");
+        assert_eq!(view.tick_count, 0);
+        assert_eq!(view.last_action, "HOLD");
+        assert_eq!(view.last_side, "NONE");
+        assert!(view.last_spread_delta.abs() < f64::EPSILON);
+        assert!(view.last_size.abs() < f64::EPSILON);
+        assert!(!view.execute);
+    }
+
+    #[test]
+    fn audit_recent_filtered_respects_limit_and_market_filter() {
+        let mut cache = fresh_cache();
+        // Interleave two markets across 5 ordered entries.
+        for (i, m) in [(0u64, "m1"), (1, "m2"), (2, "m1"), (3, "m2"), (4, "m1")] {
+            cache.push_audit(AuditSnapshot {
+                intent_id: format!("i-{i}"),
+                market_id: m.to_string(),
+                action: Action::Hold,
+                spread_delta: 0.0,
+                threshold: 0.0,
+                gate: 0.0,
+                ts_ms: i,
+                audit_hash: None,
+            });
+        }
+
+        // No filter, limit large → all 5, newest last.
+        let (all, all_avail) = cache.audit_recent_filtered(100, None);
+        assert_eq!(all.len(), 5);
+        assert_eq!(all_avail, 5);
+        assert_eq!(all.last().unwrap().intent_id, "i-4");
+
+        // Filter by m2 → only the 2 m2 entries, newest last.
+        let (m2, m2_avail) = cache.audit_recent_filtered(100, Some("m2"));
+        assert_eq!(m2.len(), 2);
+        assert_eq!(m2_avail, 2);
+        assert_eq!(m2[0].intent_id, "i-1");
+        assert_eq!(m2[1].intent_id, "i-3");
+
+        // Limit caps the returned count, but `available` still reports the
+        // total matches before the cap (3 m1 entries, only newest 2 returned).
+        let (capped, capped_avail) = cache.audit_recent_filtered(2, Some("m1"));
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped_avail, 3);
+        assert_eq!(capped[0].intent_id, "i-2");
+        assert_eq!(capped[1].intent_id, "i-4");
+    }
+
+    #[test]
+    fn audit_view_accessor_round_trips_through_thread_local() {
+        reset_cache();
+        with_cache(|c| {
+            c.push_audit(AuditSnapshot {
+                intent_id: "a".into(),
+                market_id: "m1".into(),
+                action: Action::Hold,
+                spread_delta: 0.0,
+                threshold: 0.0,
+                gate: 0.0,
+                ts_ms: 1,
+                audit_hash: None,
+            });
+            c.push_audit(AuditSnapshot {
+                intent_id: "b".into(),
+                market_id: "m2".into(),
+                action: Action::ExecuteHedge,
+                spread_delta: 0.2,
+                threshold: 0.08,
+                gate: 0.9,
+                ts_ms: 2,
+                audit_hash: Some("h".into()),
+            });
+        });
+
+        let resp = audit_view(50, None);
+        assert_eq!(resp.returned, 2);
+        assert_eq!(resp.available, 2);
+        assert_eq!(resp.limit, 50);
+        assert!(resp.market.is_none());
+        assert_eq!(resp.entries.len(), 2);
+        assert_eq!(resp.entries[0].intent_id, "a");
+        assert_eq!(resp.entries[0].action, "HOLD");
+        assert!(
+            resp.entries[0].audit_hash.is_none(),
+            "audit_hash must not appear when source had None"
+        );
+        assert_eq!(resp.entries[1].intent_id, "b");
+        assert_eq!(resp.entries[1].action, "EXECUTE_HEDGE");
+        assert_eq!(resp.entries[1].audit_hash.as_deref(), Some("h"));
+
+        // Market filter narrows the page and reports the filtered total.
+        let m1 = audit_view(50, Some("m1"));
+        assert_eq!(m1.returned, 1);
+        assert_eq!(m1.available, 1);
+        assert_eq!(m1.market.as_deref(), Some("m1"));
+        assert_eq!(m1.entries[0].intent_id, "a");
+
         reset_cache();
     }
 }
