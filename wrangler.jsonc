@@ -1,0 +1,61 @@
+{
+  // Edge-Alpha Tracer — Cloudflare Worker (Rust / workers-rs)
+  //
+  // The worker is the second workspace member (`edge-worker`). Because this is
+  // a Cargo workspace, the build command builds that specific package via
+  // `worker-build`, which emits the JS shim + wasm under
+  // `edge-worker/build/worker/`.
+
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "edge-alpha-tracer",
+  "main": "edge-worker/build/worker/shim.mjs",
+  "compatibility_date": "2025-10-01",
+
+  "build": {
+    "command": "cargo install -q worker-build --locked && cd edge-worker && worker-build --release"
+  },
+
+  // Layer 1 — asynchronous polling backstop.
+  //
+  // NOTE: Cloudflare cron has a 1-minute floor, so the *sub-second* latency
+  // advantage does NOT come from this cron; it comes from the per-request
+  // `/evaluate` and `/tick` paths (push from TxLINE). This cron is a
+  // backstop poller that re-syncs EMA/threshold state every minute so the
+  // micro-transformer stays warm between pushes.
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+
+  // Layer 3 — audit footprint persistence. The execution layer writes a
+  // content-addressed (blake3) snapshot here before updating the in-memory
+  // cache, satisfying the "secure state tracking" requirement.
+  "kv_namespaces": [
+    {
+      "binding": "EDGE_AUDIT",
+      "id": "<replace-with-wrangler-kv-namespace-create-output>"
+    }
+  ],
+
+  // Config-driven runtime wiring (handover rule: server URLs come from config,
+  // not from code). Mark as secrets via `wrangler secret put <NAME>` where
+  // noted.
+  "vars": {
+    "TXLINE_STREAM_URL": "https://txline.example.com/v1/world-cup/sse",
+    "SOLANA_PROGRAM_ID": "hedgeXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    // Risk personality defaults; overridable per deployment.
+    "EMA_ALPHA": "0.18",
+    "ADAPT_LR": "0.05",
+    "GATE_FLOOR": "0.62",
+    "SAFETY_MARGIN": "0.04",
+    "MAX_HEDGE_SIZE": "250"
+  },
+
+  // Secrets (do NOT commit real values — set with `wrangler secret put`):
+  //   TXLINE_TOKEN           — bearer token for the TxLINE SSE feed
+  //   SOLANA_INTENT_BROKER_URL — relayer/signer endpoint for EXECUTE_HEDGE intents
+
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
+}
