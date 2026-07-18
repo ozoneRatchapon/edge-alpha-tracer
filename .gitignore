@@ -1,0 +1,51 @@
+# ---- Rust ----
+/target
+**/target
+**/*.rs.bk
+*.pdb
+*.pdb-shm
+*.pdb-wal
+
+# Cargo.lock: this workspace ships a binary worker, so the lockfile IS committed
+# in practice. Uncomment the next line if you want library-style ignoring.
+# Cargo.lock
+
+# ---- worker-build / wasm artifacts ----
+**/build/
+edge-worker/build/
+build/
+*.wasm
+worker/shim.mjs
+
+# ---- wrangler / Cloudflare ----
+.wrangler/
+.dev.vars
+.dev.vars.*
+.mf/
+miniflare-*.tmp
+
+# ---- Secrets / env (never commit) ----
+*.pem
+*.key
+.env
+.env.*
+secrets.json
+secrets.toml
+
+# ---- Node (wrangler/miniflare tooling) ----
+node_modules/
+package-lock.json
+npm-debug.log*
+yarn-error.log*
+
+# ---- Editor / OS ----
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ---- Local handover / issue notes (opt-in) ----
+.handovers/
+.issues/
