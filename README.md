@@ -42,9 +42,10 @@ and where the hard scope boundaries sit.
   transactions itself.** Embedding a keypair in a Worker would be a security
   anti-pattern. The edge node is view-only w.r.t. the chain: it produces a
   blake3 content-addressed intent that a separate off-chain relayer/signer
-  (the `relayer` crate) re-verifies and submits. The relayer now exists as a
-  scaffolded crate (see "The off-chain relayer" below); its on-chain program
-  target is a documented placeholder until a real program/IDL is defined.
+  (the `relayer` crate) re-verifies and submits. The relayer submits against a
+  real, deployed Anchor program (`hedge_program`, live on Solana devnet at
+  `FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh`) — see "The on-chain hedge
+  program" below.
 - **The sub-second latency advantage comes from the push path
   (`POST /evaluate`), not the cron.** Cloudflare cron has a one-minute floor;
   the scheduled handler is a backstop re-sync of EMA/threshold state, not the
@@ -278,14 +279,18 @@ liveness-only mode, `/readyz` returns 503, and `/intent` refuses traffic until
 the operator fixes the keypair. Error messages are sanitized so the secret
 bytes never appear in logs or HTTP responses.
 
-**On-chain target (partial placeholder).** The instruction discriminator in
-`instruction.rs` is the real Anchor convention for `execute_hedge` — the first
-8 bytes of `sha256("global:execute_hedge")` — so the relayer is wire-compatible
-with a future Anchor program the moment one is deployed. What is still
-placeholder is the program address (no hedge program is deployed yet): the
-relayer builds against whatever `target_program_id` the intent carries, and the
-Borsh args layout may be refined (e.g. `size` as `u64` quanta) once the IDL
-exists. The rest of the crate is agnostic to both.
+**On-chain target (deployed).** The relayer submits against the real Anchor
+`hedge_program`, deployed and verified live on Solana devnet at
+`FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh` (see "The on-chain hedge
+program" below for the program, its IDL, and the E2E-verified wire contract).
+The instruction discriminator in `instruction.rs` is the real Anchor convention
+for `execute_hedge` — the first 8 bytes of `sha256("global:execute_hedge")`,
+matching the deployed IDL byte-for-byte. The Borsh args layout (`ExecuteHedgeArgs`
+in both `instruction.rs` and the program's `state.rs`) is locked: any future
+field change (e.g. redefining `size` as `u64` quanta) MUST be applied on both
+sides simultaneously, since the wire format is raw Borsh with no version tag.
+The relayer builds against whatever `target_program_id` the intent carries, so
+routing a market to a different cluster/program is the operator's choice.
 
 **Run.**
 
@@ -320,6 +325,70 @@ flag. Request errors (tampered hash, non-hedge action, bad program id) return
 4xx and are never retriable; relayer-state errors (keypair/config) return 500
 and are retriable after operator fix; RPC submit failures return 502 and are
 retriable.
+
+## The on-chain hedge program (`hedge-program/`)
+
+A real, deployed Anchor 1.x program that is the autonomous agent's on-chain
+execution footprint. It lives in its own Cargo workspace
+(`hedge-program/`, excluded from the worker/relayer workspace so it can never
+break the core build) and ships a single instruction, `execute_hedge`, that
+the relayer calls the instant the brain layer flags a mispricing.
+
+**Deployed & verified on Solana devnet.**
+
+| Field              | Value                                                        |
+|--------------------|--------------------------------------------------------------|
+| Program id         | `FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh`               |
+| Cluster            | devnet                                                       |
+| Owner              | `BPFLoaderUpgradeab1e` (standard upgradeable loader)         |
+| Authority          | the deployer wallet (upgradeable)                            |
+| `.so` size         | 147,696 bytes                                                |
+| Compute per ix     | ~10,080 CU (verified on-chain)                               |
+
+**Instruction: `execute_hedge`.** Validates the payload (side tag, gate range,
+size finiteness), initialises a `HedgePosition` PDA, and emits a
+`HedgeExecuted` event. The account layout is the three-account shape the
+relayer builds:
+
+| # | account          | signer | writable | role                                |
+|---|------------------|:------:|:--------:|-------------------------------------|
+| 0 | `relayer`        |   ✓    |    ✓     | fee payer + recorded authority      |
+| 1 | `hedge_position` |        |    ✓     | PDA being initialised (rent-funded) |
+| 2 | `system_program` |        |          | required by `init` for rent         |
+
+**PDA seed scheme (replay protection).** Seeds are `[b"hedge",
+blake3(intent_id)]`. The raw `intent_id` is 68 bytes
+(`eit_` + 64-char blake3 hex), which exceeds Solana's 32-byte-per-seed cap and
+silently yields no bump — so both sides seed on its 32-byte blake3 digest
+instead. A replayed submission of the same intent collides at `init` (account
+already exists), giving the on-chain half of the replay protection the relayer
+also enforces via its monotonic nonce.
+
+**Wire contract (E2E-verified).** The instruction discriminator
+(`sha256("global:execute_hedge")[..8]` = `364769e92a979a6e`) and the Borsh
+`ExecuteHedgeArgs` layout (10 fields, including the trailing `hash: [u8;32]`)
+are byte-for-byte mirrors on both the relayer (`instruction.rs`) and the
+program (`state.rs`). The contract has been verified live: multiple relayer →
+devnet submissions landed, each creating a `HedgePosition` PDA with the correct
+Anchor account discriminator (`sha256("account:HedgePosition")[..8]` =
+`58532aee7d63fc34`), the correct owner, and the intent's `intent_id` stored
+verbatim in the account data.
+
+**IDL.** The generated IDL is committed at `idl/hedge_program.json` for
+inspection. The on-chain `.so` and keypair live under the gitignored
+`hedge-program/target/`.
+
+**E2E test.** `relayer::submit::tests::submit_lands_execute_hedge_on_devnet`
+is a gated (`#[ignore]`) integration test that drives the full relayer →
+devnet → PDA-init path against the deployed program. Run it with a funded
+keypair:
+
+    cargo test -p relayer --lib submit_lands_execute_hedge_on_devnet -- --ignored --nocapture
+
+**Roadmap (post-hackathon).** Vault custody (SPL-USDC), `size` as `u64`
+quanta, an authority allow-list for relayers, and a `settle_position`
+instruction that CPIs into TxLINE's `validate_stat` via Merkle proofs for
+trustless resolution.
 
 ## License
 

@@ -1,0 +1,408 @@
+{
+  "address": "FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh",
+  "metadata": {
+    "name": "hedge_program",
+    "version": "0.1.0",
+    "spec": "0.1.0",
+    "description": "Created with Anchor"
+  },
+  "docs": [
+    "Edge-Alpha Tracer hedge program instruction surface.",
+    "",
+    "Exposes a single instruction today; the module form keeps room to add a",
+    "future `settle_position` or `pause` without touching the dispatch shape",
+    "Anchor generates."
+  ],
+  "instructions": [
+    {
+      "name": "execute_hedge",
+      "docs": [
+        "Record one executed hedge intent on-chain at a content-addressed PDA.",
+        "",
+        "Called by the relayer with the brain layer's verdict. Validates the",
+        "payload, initialises the [`HedgePosition`] PDA, and emits",
+        "[`HedgeExecuted`]. See [`ExecuteHedge`] for the account layout and the",
+        "replay-protection property of the PDA seeds."
+      ],
+      "discriminator": [
+        54,
+        71,
+        105,
+        233,
+        42,
+        151,
+        154,
+        110
+      ],
+      "accounts": [
+        {
+          "name": "relayer",
+          "docs": [
+            "The relayer / keeper that signed and is paying for the account. Recorded",
+            "on the position so the on-chain history is self-describing, and so a",
+            "future authority gate can assert against this key."
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "hedge_position",
+          "docs": [
+            "The hedge position being created. `init` funds the account from",
+            "`relayer`; the seed scheme makes a replay collide here rather than",
+            "silently overwrite."
+          ],
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  104,
+                  101,
+                  100,
+                  103,
+                  101
+                ]
+              },
+              {
+                "kind": "arg",
+                "path": "args.hash"
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "docs": [
+            "Required by `init` to perform the rent-transfer into the new account."
+          ],
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "ExecuteHedgeArgs"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "accounts": [
+    {
+      "name": "HedgePosition",
+      "discriminator": [
+        88,
+        83,
+        42,
+        238,
+        125,
+        99,
+        252,
+        52
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "HedgeExecuted",
+      "discriminator": [
+        189,
+        3,
+        18,
+        254,
+        68,
+        185,
+        228,
+        211
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "InvalidSide",
+      "msg": "side tag must be 0 (LongOnchain) or 1 (ShortOnchain)"
+    },
+    {
+      "code": 6001,
+      "name": "GateOutOfRange",
+      "msg": "gate must be within [0.0, 1.0]"
+    },
+    {
+      "code": 6002,
+      "name": "InvalidSize",
+      "msg": "size must be finite and non-negative"
+    }
+  ],
+  "types": [
+    {
+      "name": "ExecuteHedgeArgs",
+      "docs": [
+        "Instruction arguments for `execute_hedge`.",
+        "",
+        "**Wire invariant:** this is the Borsh mirror of",
+        "`relayer::instruction::ExecuteHedgeArgs`. Same fields, same order, same",
+        "types. Do not reorder, add, remove, or retype a field here without making",
+        "the identical change in the relayer — the two structs are serialized over",
+        "the wire as raw Borsh with no version tag, so any drift silently breaks",
+        "deserialization."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "intent_id",
+            "docs": [
+              "`eit_<blake3>` — content-addressed intent id."
+            ],
+            "type": "string"
+          },
+          {
+            "name": "market_id",
+            "docs": [
+              "Market this hedge settles (e.g. `fifa-wc-br-arg`)."
+            ],
+            "type": "string"
+          },
+          {
+            "name": "side",
+            "docs": [
+              "Hedge direction tag: `0 = LongOnchain`, `1 = ShortOnchain`."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "size",
+            "docs": [
+              "Notional hedge size (brain-layer native units)."
+            ],
+            "type": "f64"
+          },
+          {
+            "name": "spread_delta",
+            "docs": [
+              "Spread delta that triggered the hedge."
+            ],
+            "type": "f64"
+          },
+          {
+            "name": "threshold",
+            "docs": [
+              "Gated threshold that fired."
+            ],
+            "type": "f64"
+          },
+          {
+            "name": "gate",
+            "docs": [
+              "Confidence gate at firing time, in `[0.0, 1.0]`."
+            ],
+            "type": "f64"
+          },
+          {
+            "name": "nonce",
+            "docs": [
+              "Monotonic per-brain nonce (replay protection + PDA seed)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "ts_ms",
+            "docs": [
+              "Wall-clock milliseconds from the edge node."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "hash",
+            "docs": [
+              "blake3(`intent_id`) — the 32-byte PDA seed material. The raw `intent_id`",
+              "(68 bytes) exceeds Solana's 32-byte-per-seed cap, so both the relayer",
+              "and this program seed on its 32-byte blake3 digest instead. MUST be the",
+              "final field and match the relayer's `ExecuteHedgeArgs::hash` byte-for-byte",
+              "(raw Borsh wire, no version tag)."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "HedgeExecuted",
+      "docs": [
+        "Emitted on every successful `execute_hedge`. Anchor writes this into the",
+        "transaction's return data / event log, so a relayer or explorer can confirm",
+        "the hedge landed without reading the account back."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "intent_id",
+            "type": "string"
+          },
+          {
+            "name": "market_id",
+            "type": "string"
+          },
+          {
+            "name": "side",
+            "docs": [
+              "`0 = LongOnchain`, `1 = ShortOnchain`."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "nonce",
+            "type": "u64"
+          },
+          {
+            "name": "relayer",
+            "type": "pubkey"
+          },
+          {
+            "name": "ts_ms",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "HedgePosition",
+      "docs": [
+        "Persistent record of one executed hedge intent.",
+        "",
+        "Stored at a PDA seeded `[HEDGE_SEED, hash]` (see `constants::HEDGE_SEED`),",
+        "where `hash = blake3(intent_id)` is the 32-byte digest carried in",
+        "[`ExecuteHedgeArgs::hash`]. The raw `intent_id` string is 68 bytes",
+        "(`eit_` + 64-char blake3 hex), which exceeds Solana's 32-byte-per-seed cap",
+        "(`Pubkey::find_program_address` finds no viable bump for any over-length",
+        "seed), so the relayer and the program both seed on its 32-byte blake3",
+        "digest instead. This makes `execute_hedge` idempotent across replays: a",
+        "second submission of the same intent fails at `init` because the PDA already",
+        "exists — the on-chain half of the replay-protection the relayer also enforces",
+        "with its monotonic nonce."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "intent_id",
+            "docs": [
+              "Content-addressed intent id (`eit_<blake3>`, 68 chars: `eit_` + 64-char",
+              "hex digest). Mirrors the relayer arg; stored so the on-chain record can",
+              "be cross-referenced with the edge audit trail by the same greppable key."
+            ],
+            "type": "string"
+          },
+          {
+            "name": "market_id",
+            "docs": [
+              "Market this hedge settles (e.g. `fifa-wc-br-arg`). Mirrors the relayer",
+              "arg; stored for on-chain per-market indexing."
+            ],
+            "type": "string"
+          },
+          {
+            "name": "side",
+            "docs": [
+              "Hedge direction enum tag: `0 = LongOnchain`, `1 = ShortOnchain`. MUST",
+              "match `relayer::instruction::side_tag` exactly."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "size",
+            "docs": [
+              "Notional hedge size, in the brain layer's native units. Kept as `f64`",
+              "here to match the relayer wire format today. A future revision may",
+              "redefine this as `u64` quanta (the relayer module docs already call this",
+              "out); that change MUST be applied on both sides simultaneously since the",
+              "raw bytes are shared."
+            ],
+            "type": "f64"
+          },
+          {
+            "name": "spread_delta",
+            "docs": [
+              "Spread delta that triggered the hedge (on-chain telemetry)."
+            ],
+            "type": "f64"
+          },
+          {
+            "name": "threshold",
+            "docs": [
+              "Gated threshold that fired (on-chain telemetry)."
+            ],
+            "type": "f64"
+          },
+          {
+            "name": "gate",
+            "docs": [
+              "Confidence gate at firing time, expected in `[0.0, 1.0]` (on-chain",
+              "telemetry). The relayer validates this range before sending."
+            ],
+            "type": "f64"
+          },
+          {
+            "name": "nonce",
+            "docs": [
+              "Monotonic per-brain nonce (relayer-layer replay protection). No longer a",
+              "PDA seed — the PDA is seeded on `hash` (blake3 of `intent_id`) instead."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "ts_ms",
+            "docs": [
+              "Wall-clock milliseconds from the edge node at firing time."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "hash",
+            "docs": [
+              "blake3(`intent_id`) — the 32-byte PDA seed material. Cached on the",
+              "account so a later instruction can re-derive this PDA without re-hashing",
+              "the (68-byte, over-the-seed-cap) `intent_id` string."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "relayer",
+            "docs": [
+              "Relayer that signed and submitted this hedge. Recorded so the on-chain",
+              "history is self-describing (which keeper executed it) and so a future",
+              "authority gate can assert `relayer == ctx.accounts.relayer.key()`."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "bump",
+            "docs": [
+              "Canonical bump seed for the account's PDA, cached so later instructions",
+              "(e.g. a future `settle_position`) can re-derive the address without",
+              "re-running `find_program_address`."
+            ],
+            "type": "u8"
+          }
+        ]
+      }
+    }
+  ]
+}
