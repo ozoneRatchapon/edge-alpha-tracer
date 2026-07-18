@@ -14,12 +14,16 @@ use anchor_lang::prelude::*;
 
 /// Persistent record of one executed hedge intent.
 ///
-/// Stored at a PDA seeded `[HEDGE_SEED, intent_id.as_bytes(), nonce.to_le_bytes()]`
-/// (see `constants::HEDGE_SEED`), so each `(intent_id, nonce)` pair maps to
-/// exactly one account. This makes `execute_hedge` idempotent across replays:
-/// a second submission of the same intent fails at `init` because the PDA
-/// already exists — which is exactly the replay-protection property the relayer
-/// layer also enforces with its monotonic nonce.
+/// Stored at a PDA seeded `[HEDGE_SEED, hash]` (see `constants::HEDGE_SEED`),
+/// where `hash = blake3(intent_id)` is the 32-byte digest carried in
+/// [`ExecuteHedgeArgs::hash`]. The raw `intent_id` string is 68 bytes
+/// (`eit_` + 64-char blake3 hex), which exceeds Solana's 32-byte-per-seed cap
+/// (`Pubkey::find_program_address` finds no viable bump for any over-length
+/// seed), so the relayer and the program both seed on its 32-byte blake3
+/// digest instead. This makes `execute_hedge` idempotent across replays: a
+/// second submission of the same intent fails at `init` because the PDA already
+/// exists — the on-chain half of the replay-protection the relayer also enforces
+/// with its monotonic nonce.
 #[account]
 #[derive(InitSpace)]
 pub struct HedgePosition {
@@ -48,11 +52,15 @@ pub struct HedgePosition {
     /// Confidence gate at firing time, expected in `[0.0, 1.0]` (on-chain
     /// telemetry). The relayer validates this range before sending.
     pub gate: f64,
-    /// Monotonic per-brain nonce. Doubles as a PDA-uniqueness seed so two
-    /// intents that ever share an `intent_id` still land in distinct accounts.
+    /// Monotonic per-brain nonce (relayer-layer replay protection). No longer a
+    /// PDA seed — the PDA is seeded on `hash` (blake3 of `intent_id`) instead.
     pub nonce: u64,
     /// Wall-clock milliseconds from the edge node at firing time.
     pub ts_ms: u64,
+    /// blake3(`intent_id`) — the 32-byte PDA seed material. Cached on the
+    /// account so a later instruction can re-derive this PDA without re-hashing
+    /// the (68-byte, over-the-seed-cap) `intent_id` string.
+    pub hash: [u8; 32],
     /// Relayer that signed and submitted this hedge. Recorded so the on-chain
     /// history is self-describing (which keeper executed it) and so a future
     /// authority gate can assert `relayer == ctx.accounts.relayer.key()`.
@@ -91,4 +99,10 @@ pub struct ExecuteHedgeArgs {
     pub nonce: u64,
     /// Wall-clock milliseconds from the edge node.
     pub ts_ms: u64,
+    /// blake3(`intent_id`) — the 32-byte PDA seed material. The raw `intent_id`
+    /// (68 bytes) exceeds Solana's 32-byte-per-seed cap, so both the relayer
+    /// and this program seed on its 32-byte blake3 digest instead. MUST be the
+    /// final field and match the relayer's `ExecuteHedgeArgs::hash` byte-for-byte
+    /// (raw Borsh wire, no version tag).
+    pub hash: [u8; 32],
 }

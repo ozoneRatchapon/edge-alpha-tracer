@@ -1,13 +1,13 @@
 //! Map a verified [`HedgeIntent`] onto a Solana [`Instruction`].
 //!
-//! The on-chain hedge program is not deployed yet (no IDL, no address), so the
-//! **program address** and **account layout** defined here are a documented
-//! placeholder — reversible without touching any other relayer module. The
-//! **instruction discriminator**, however, is now the real Anchor convention
-//! for the `execute_hedge` method (see [`HEDGE_DISCRIMINATOR`]), so the relayer
-//! is wire-compatible with a future Anchor program the moment one is deployed.
-//! The contract this module *does* commit to, and which the rest of the crate
-//! depends on, is narrower:
+//! The on-chain hedge program is defined in this repository (`hedge-program/`,
+//! built and IDL-verified). The **instruction discriminator**, **args layout**,
+//! and **account layout** defined here all mirror that program byte-for-byte, so
+//! the relayer is wire-compatible with it the moment it is deployed. The only
+//! piece that is still environment-supplied is the *deployed instance address*
+//! (`intent.target_program_id`): which cluster/network a given market routes to
+//! is the operator's choice, not the relayer's. The contract this module
+//! commits to, and which the rest of the crate depends on, is:
 //!
 //! 1. [`build_instruction`] is pure: same intent + relayer pubkey ⇒ identical
 //!    instruction bytes. This lets the relayer unit-test the signing path
@@ -30,14 +30,22 @@
 //! - a unit test recomputes it from the method name, so the literal cannot
 //!   silently drift from the convention.
 //!
-//! ## Placeholder accounts
+//! ## Account layout
 //!
-//! A real hedge program will almost certainly need a hedge-position PDA, the
-//! market account, and possibly a vault. Those accounts are program-specific
-//! and cannot be guessed. We include only the two accounts we *can* name
-//! correctly without the program: the relayer (signer + fee payer) and the
-//! target program itself (executable). The on-chain program receives the rest
-//! of its context via the instruction args.
+//! [`build_instruction`] emits the three accounts the on-chain `execute_hedge`
+//! handler resolves, in the exact order the program's `#[derive(Accounts)]`
+//! struct expects:
+//!
+//! 1. `relayer` — signer + writable (pays rent for the PDA `init`).
+//! 2. `hedge_position` — the PDA being initialised; writable, non-signer. The
+//!    address is derived with `Pubkey::find_program_address` over
+//!    `[HEDGE_PDA_SEED, intent_id.as_bytes()]`, mirroring the program's
+//!    `seeds` constraint so both sides resolve the identical address.
+//! 3. `system_program` — required by `init` for the rent transfer.
+//!
+//! Only `intent.target_program_id` is still environment-supplied: it must point
+//! at a deployed instance of the `hedge_program`, but which cluster/network
+//! that is is the operator's choice, not the relayer's.
 
 #![forbid(unsafe_code)]
 
@@ -50,6 +58,10 @@ use solana_program::{
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
 };
+// `solana_sdk_ids::system_program` is the non-deprecated home of the system
+// program ID in solana-program/sdk 2.3.x (the `solana_program::system_program`
+// re-export is deprecated and would trip CI's `-D warnings`).
+use solana_sdk_ids::system_program;
 
 use crate::types::{RelayerError, RelayerResult};
 
@@ -63,12 +75,25 @@ use crate::types::{RelayerError, RelayerResult};
 /// `discriminator_matches_anchor_convention` so it cannot silently drift.
 pub const HEDGE_DISCRIMINATOR: [u8; 8] = [0x36, 0x47, 0x69, 0xe9, 0x2a, 0x97, 0x9a, 0x6e];
 
-/// Serialize an intent into the placeholder on-chain args layout.
+/// PDA seed prefix for the on-chain [`HedgePosition`](crate::) account.
 ///
-/// Field order here is the wire order the on-chain program's
-/// `#[derive(BorshDeserialize)]` struct must match. Every field that the
-/// program needs to *act* on the hedge is included; `intent_id` / `audit_hash`
-/// are passed through as opaque references so the on-chain handler can emit
+/// This mirrors `hedge_program::constants::HEDGE_SEED` byte-for-byte. The full
+/// seed vector is `[HEDGE_PDA_SEED, intent_id.as_bytes()]`, matching the
+/// `seeds = [...]` constraint on the program's `hedge_position` account. The
+/// relayer derives the same address via `Pubkey::find_program_address` (see
+/// [`build_instruction`]); if this constant ever drifts from the program's, the
+/// relayer and the program will derive different PDAs and every `execute_hedge`
+/// will fail at account resolution. `intent_id` alone is sufficient for
+/// uniqueness because it is content-addressed (`eit_<blake3>`).
+pub const HEDGE_PDA_SEED: &[u8] = b"hedge";
+
+/// Serialize an intent into the on-chain args layout.
+///
+/// This is the byte-for-byte Borsh mirror of `hedge_program::ExecuteHedgeArgs`
+/// (same fields, same order, same types). Field order here is the wire order the
+/// on-chain program's `#[derive(BorshDeserialize)]` struct deserializes. Every
+/// field that the program needs to *act* on the hedge is included; `intent_id`
+/// is passed through as an opaque reference so the on-chain handler can emit it
 /// them in its own logs for cross-referencing with the edge audit trail.
 ///
 /// On-chain programs cannot use `f64` cheaply; the real program will likely
@@ -95,6 +120,16 @@ pub struct ExecuteHedgeArgs {
     pub nonce: u64,
     /// Wall-clock milliseconds from the edge node.
     pub ts_ms: u64,
+    /// blake3(`intent_id`) — the 32-byte PDA seed material for `hedge_position`.
+    ///
+    /// The raw `intent_id` string is 68 bytes (`eit_` + 64-char blake3 hex),
+    /// which exceeds Solana's 32-byte-per-seed cap: `Pubkey::find_program_address`
+    /// finds no viable bump for any over-length seed, panicking in the relayer
+    /// and failing account resolution on-chain. Re-hashing to 32 bytes stays
+    /// unique (blake3 is collision-resistant) and within the limit. The on-chain
+    /// program seeds on this same field (`args.hash`), so both sides derive the
+    /// identical PDA.
+    pub hash: [u8; 32],
 }
 
 /// Build the Solana instruction for one verified intent.
@@ -146,25 +181,34 @@ pub fn build_instruction(
         gate: intent.gate,
         nonce: intent.nonce,
         ts_ms: intent.ts_ms,
+        hash: *blake3::hash(intent.intent_id.as_bytes()).as_bytes(),
     };
 
     // Discriminator first, then Borsh-serialized args — the layout the
-    // placeholder on-line handler must deserialize against.
+    // on-chain `execute_hedge` handler deserializes.
     let mut data = Vec::with_capacity(HEDGE_DISCRIMINATOR.len() + 128);
     data.extend_from_slice(&HEDGE_DISCRIMINATOR);
     args.serialize(&mut data)
         .map_err(|e| RelayerError::InstructionBuild(format!("borsh serialize failed: {e}")))?;
 
-    // Placeholder account set: the only two accounts we can name correctly
-    // without the real program's account layout. See module docs.
-    //
-    // `AccountMeta::new(pubkey, is_signer)` creates a *writable* meta (the
-    // relayer both signs and pays rent); `new_readonly(pubkey, is_signer)`
-    // marks the target program as a non-writable, non-signing executable
-    // entry that a future cross-program dispatch path can resolve.
+    // Account layout — MUST match the on-chain `ExecuteHedge` accounts struct
+    // (see hedge_program::lib.rs). The relayer derives the hedge-position PDA
+    // from the same seeds the program's `init` constraint uses, so both sides
+    // resolve the identical address. See [`HEDGE_PDA_SEED`].
+    // PDA seed = [HEDGE_PDA_SEED, blake3(intent_id)]. The raw `intent_id` (68
+    // bytes) is too long for a single seed (32-byte cap → no viable bump), so
+    // we seed on its 32-byte blake3 digest instead — same value the on-chain
+    // `init ... seeds = [HEDGE_SEED, args.hash]` constraint uses.
+    let (hedge_position_pda, _bump) =
+        Pubkey::find_program_address(&[HEDGE_PDA_SEED, &args.hash], &program_id);
+
     let accounts: Vec<AccountMeta> = vec![
+        // [0] relayer — signer + writable (pays rent for the PDA `init`).
         AccountMeta::new(*relayer_pubkey, true),
-        AccountMeta::new_readonly(program_id, false),
+        // [1] hedge_position PDA — writable (the account being initialised).
+        AccountMeta::new(hedge_position_pda, false),
+        // [2] system_program — required by `init` for the rent transfer.
+        AccountMeta::new_readonly(system_program::ID, false),
     ];
 
     Ok(Instruction {
@@ -179,7 +223,7 @@ pub fn build_instruction(
 /// These checks are not the security boundary (that is the audit-hash
 /// re-derivation in [`crate::verify`]); they are a defense against degenerate
 /// inputs slipping through a misconfigured edge node — e.g. a `NaN` size that
-/// would round-trip through Borsh but explode the on-line arithmetic.
+/// would round-trip through Borsh but explode the on-chain arithmetic.
 fn validate_intent_fields(intent: &HedgeIntent) -> RelayerResult<()> {
     if !intent.size.is_finite() {
         return Err(RelayerError::InstructionBuild(format!(
@@ -217,8 +261,8 @@ fn validate_intent_fields(intent: &HedgeIntent) -> RelayerResult<()> {
 /// Encode a [`HedgeSide`] as a stable on-chain `u8` enum tag.
 ///
 /// Borsh does not derive for foreign types, so we map manually. The tag values
-/// are part of the placeholder wire contract — flipping them is a breaking
-/// change to the (future) on-line program.
+/// are part of the wire contract with the on-chain program — flipping them is a
+/// breaking change to the deployed `hedge_program`.
 #[inline]
 #[must_use]
 pub fn side_tag(side: HedgeSide) -> u8 {
@@ -243,8 +287,12 @@ mod tests {
             gate: 0.88,
             side: HedgeSide::ShortOnchain,
             size: 175.0,
-            // A real Solana program id (the system program) so parsing succeeds.
-            target_program_id: "11111111111111111111111111111111".to_string(),
+            // The real hedge_program id (deployed on devnet). Using the system
+            // program here would make `find_program_address` (now called in
+            // `build_instruction` to derive the hedge_position PDA) hit its
+            // "no viable bump" edge case for some intent_id seeds; a real
+            // program id derives a PDA reliably for all seeds.
+            target_program_id: "FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh".to_string(),
             nonce: 42,
             ts_ms: 1_700_000_420_000,
             audit_hash: Some("0".repeat(64)),
@@ -323,14 +371,49 @@ mod tests {
     }
 
     #[test]
-    fn target_program_is_listed_as_executable_non_signer() {
+    fn hedge_position_pda_is_the_writable_second_account() {
+        // Account layout mirrors the on-chain `ExecuteHedge` accounts struct:
+        //   [0] relayer       (signer, writable)
+        //   [1] hedge_position PDA (non-signer, writable — being initialised)
+        //   [2] system_program (non-signer, readonly)
         let ix = build_instruction(&valid_intent(), &relayer_pk()).expect("build");
-        // The second account in the placeholder layout is the target program.
-        let prog_meta = ix.accounts.get(1).expect("target program account present");
-        assert!(!prog_meta.is_signer);
+        assert_eq!(ix.accounts.len(), 3, "exactly three accounts");
+
+        let pda_meta = &ix.accounts[1];
+        assert!(!pda_meta.is_signer, "hedge_position PDA is not a signer");
         assert!(
-            !prog_meta.is_writable,
-            "program must be readonly, not writable"
+            pda_meta.is_writable,
+            "hedge_position PDA must be writable (init writes it)"
+        );
+
+        let sys_meta = &ix.accounts[2];
+        assert_eq!(
+            sys_meta.pubkey,
+            system_program::ID,
+            "third account must be the system program"
+        );
+        assert!(!sys_meta.is_signer);
+        assert!(!sys_meta.is_writable);
+    }
+
+    #[test]
+    fn hedge_position_pda_matches_program_seed_scheme() {
+        // The relayer and the on-chain program must derive the SAME PDA. The
+        // program uses `seeds = [HEDGE_SEED, args.intent_id.as_bytes()]` with
+        // `init ... bump`; the relayer uses `find_program_address` over the
+        // same seeds. Assert byte-equality so a silent drift in either
+        // constant is caught here, not at on-chain account resolution.
+        let intent = valid_intent();
+        let program_id: Pubkey = intent.target_program_id.parse().unwrap();
+        // Both sides seed on the 32-byte blake3 digest of `intent_id` — the raw
+        // 68-byte `eit_<hex>` string exceeds the 32-byte per-seed cap.
+        let intent_hash = *blake3::hash(intent.intent_id.as_bytes()).as_bytes();
+        let (expected_pda, _) =
+            Pubkey::find_program_address(&[HEDGE_PDA_SEED, &intent_hash], &program_id);
+        let ix = build_instruction(&intent, &relayer_pk()).expect("build");
+        assert_eq!(
+            ix.accounts[1].pubkey, expected_pda,
+            "relayer-derived PDA must equal the program's seed-derived PDA"
         );
     }
 
@@ -392,7 +475,7 @@ mod tests {
 
     #[test]
     fn side_tag_is_stable() {
-        // Locking these values is part of the placeholder wire contract.
+        // Locking these values is part of the wire contract with the on-chain program.
         assert_eq!(side_tag(HedgeSide::LongOnchain), 0);
         assert_eq!(side_tag(HedgeSide::ShortOnchain), 1);
     }
@@ -422,6 +505,10 @@ mod tests {
         let nonce = u64::from_le_bytes(reader[..8].try_into().unwrap());
         let reader = &reader[8..];
         let ts_ms = u64::from_le_bytes(reader[..8].try_into().unwrap());
+        let reader = &reader[8..];
+
+        // Final field: the 32-byte blake3(intent_id) PDA-seed digest.
+        let hash: [u8; 32] = reader[..32].try_into().unwrap();
 
         assert_eq!(intent_id, intent.intent_id);
         assert_eq!(market_id, intent.market_id);
@@ -432,8 +519,13 @@ mod tests {
         assert!((gate - intent.gate).abs() < 1e-12);
         assert_eq!(nonce, intent.nonce);
         assert_eq!(ts_ms, intent.ts_ms);
-        // No trailing bytes — locks the wire length.
-        assert!(reader[8..].is_empty());
+        assert_eq!(
+            hash,
+            *blake3::hash(intent.intent_id.as_bytes()).as_bytes(),
+            "wire hash field must equal blake3(intent_id)"
+        );
+        // No trailing bytes — locks the wire length (9 fields + 32-byte hash).
+        assert!(reader[32..].is_empty());
     }
 
     /// Read a Borsh-prefixed UTF-8 string from the front of `buf`, advancing

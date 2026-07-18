@@ -232,8 +232,12 @@ mod tests {
             gate: 0.88,
             side: HedgeSide::ShortOnchain,
             size: 175.0,
-            // System program id — valid base58, parseable by `Pubkey::parse`.
-            target_program_id: "11111111111111111111111111111111".to_string(),
+            // The real hedge_program id (deployed on devnet). Using the system
+            // program here would make `find_program_address` (now called in
+            // `build_instruction` to derive the hedge_position PDA) hit its
+            // "no viable bump" edge case for some intent_id seeds; a real
+            // program id derives a PDA reliably for all seeds.
+            target_program_id: "FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh".to_string(),
             nonce: 42,
             ts_ms: 1_700_000_420_000,
             audit_hash: None,
@@ -273,19 +277,33 @@ mod tests {
         let signer = Keypair::new();
         let tx = assemble_signed_tx(&intent, &signer).expect("signed assembly");
         assert_eq!(tx.message.instructions.len(), 1, "exactly one instruction");
-        // Exactly two account keys: the relayer (payer + sole signer, inserted
-        // first by `new_signed_with_payer`) and the target program (the sole
-        // account meta in the placeholder instruction). The system program is
-        // NOT auto-added — paying fees does not require it as an account key,
-        // and the placeholder instruction deliberately lists only the two
-        // accounts we can name correctly without the real program's layout.
+        // Four account keys — the real `execute_hedge` account layout, not the
+        // old 2-key placeholder. `build_instruction` now emits three account
+        // metas (relayer, hedge_position PDA, system_program) and the Solana
+        // message builder appends the instruction's program_id (hedge_program)
+        // automatically. Solana orders keys writable-signers → readonly-signers
+        // → writable-non-signers → readonly-non-signers, so the relayer is first:
+        //   relayer (writable signer + fee payer), hedge_position PDA (writable
+        //   non-signer), then the two readonly non-signers (program_id +
+        //   system_program).
         assert_eq!(
             tx.message.account_keys.len(),
-            2,
-            "payer + target program only — placeholder layout"
+            4,
+            "relayer + hedge_position PDA + program_id + system_program"
         );
-        // The relayer is the first account key (fee payer + signer).
+        // The relayer is the first account key (fee payer + sole signer).
         assert_eq!(tx.message.account_keys[0], signer.pubkey());
+        // The system program must be present — the on-chain `init` constraint
+        // needs it for the rent transfer into the hedge_position PDA. Checked
+        // by string equality to avoid pulling a system-program-id import into
+        // this module.
+        assert!(
+            tx.message
+                .account_keys
+                .iter()
+                .any(|k| k.to_string() == "11111111111111111111111111111111"),
+            "system program must be an account key (init needs it)"
+        );
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub struct ExecuteHedge<'info> {
         init,
         payer = relayer,
         space = 8 + HedgePosition::INIT_SPACE,
-        seeds = [HEDGE_SEED, args.intent_id.as_bytes()],
+        seeds = [HEDGE_SEED, args.hash.as_ref()],
         bump,
     )]
     pub hedge_position: Account<'info, HedgePosition>,
@@ -157,6 +157,7 @@ pub fn handler(ctx: Context<ExecuteHedge>, args: ExecuteHedgeArgs) -> Result<()>
     position.gate = args.gate;
     position.nonce = args.nonce;
     position.ts_ms = args.ts_ms;
+    position.hash = args.hash;
     position.relayer = ctx.accounts.relayer.key();
     // `ctx.bumps.hedge_position` is the canonical bump Anchor just resolved; we
     // cache it so a future instruction can re-derive the address in O(1).

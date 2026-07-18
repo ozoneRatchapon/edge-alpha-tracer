@@ -53,11 +53,17 @@ serde_json = "1"
 solana-program = "2.2"
 solana-sdk = "2.2"
 solana-client = "2.2"
+# `solana-sdk-ids`: non-deprecated home of `system_program::ID`. In 2.3.x
+# `solana_program::system_program` (and `solana_sdk::system_program`) are
+# deprecated in favour of this crate; `instruction.rs` passes the system
+# program as the read-only 3rd account of `execute_hedge` (required by the
+# program's `init` constraint for the rent transfer).
+solana-sdk-ids = "2.2"
 
 # Instruction data is Borsh-serialized to match the on-chain program's
-# `#[derive(BorshSerialize)]` args struct. The discriminator + layout are
-# documented in `instruction.rs` as a reversible placeholder until a real
-# program / IDL exists.
+# `#[derive(BorshSerialize)]` args struct byte-for-byte. The discriminator,
+# args layout, and account layout are all documented in `instruction.rs` and
+# now mirror the deployed `hedge_program` (see `hedge-program/`).
 borsh = "1"
 
 # `bs58` decodes the operator-supplied base58 keypair in `signer.rs` to its raw
