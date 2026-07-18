@@ -77,27 +77,85 @@ pub async fn poll_txline(cfg: &EdgeConfig, now_ms: u64) -> Result<IngestionBatch
 /// ([`crate::pipeline::run_tick_streaming`]) can reuse the exact same request
 /// shape (headers, auth, source hint) without duplicating the construction.
 ///
+/// # Auth model
+/// TxLINE requires two credentials on every data request (documented
+/// "Access Flow" step 5):
+/// - `Authorization: Bearer <guest-jwt>` — the time-limited Guest JWT.
+/// - `X-Api-Token: <api-token>` — the persistent token from
+///   `/api/token/activate`.
+///
+/// The Guest JWT is short-lived. Per the documented credential lifecycle,
+/// when a data request returns `401`, the worker renews the JWT by calling
+/// `POST /auth/guest/start` on the same host (`cfg.txline_auth_url`) and
+/// retries the request once with the new JWT and the same API token. The
+/// API token persists across renewals.
+///
 /// # Errors
-/// Returns a [`worker::Error`] if the request cannot be built or the response
-/// is non-2xx.
+/// Returns a [`worker::Error`] if the request cannot be built, the response
+/// is non-2xx (after an optional one-shot renewal), or a required renewal
+/// call itself fails.
 pub async fn fetch_txline_response(cfg: &EdgeConfig) -> Result<Response> {
-    // Build the request with SSE-appropriate headers. We construct a
-    // `worker::Request` (rather than using `Fetch::Url`) so we can attach the
-    // bearer token when the feed requires authentication.
-    let mut req = Request::new(&cfg.txline_stream_url, Method::Get)?;
-    {
-        let h = req.headers_mut()?;
-        h.set("accept", "text/event-stream")?;
-        h.set("cache-control", "no-cache")?;
-        // TxLINE 104-feed gateway recognises this hint and prefers the
-        // premium TxOdds reference line in the response.
-        h.set("x-txline-source", "txodds-premium")?;
-        if let Some(token) = cfg.txline_token.as_ref() {
-            h.set("authorization", &format!("Bearer {}", token.as_str()))?;
-        }
+    // First attempt with the seed Guest JWT (`cfg.txline_token`). The JWT may
+    // already be stale if the isolate was cold for longer than the JWT TTL,
+    // in which case the server replies `401` and we renew below.
+    let resp = send_stream_request(cfg, cfg.txline_token.as_ref().map(|s| s.as_str())).await?;
+    if resp.status_code() != 401 || cfg.txline_api_token.is_none() {
+        return require_2xx(resp);
     }
 
-    let resp = Fetch::Request(req).send().await?;
+    // `401` with an API token configured ⇒ the Guest JWT expired (or was
+    // never seeded). Renew it from `/auth/guest/start` on the same host and
+    // retry exactly once. Without an API token there is nothing to gain from
+    // renewal, so we surface the original `401` via `require_2xx`.
+    let fresh_jwt = renew_guest_jwt(&cfg.txline_auth_url).await?;
+    let resp = send_stream_request(cfg, Some(&fresh_jwt)).await?;
+    require_2xx(resp)
+}
+
+/// Build and send one SSE stream request with the TxLINE header set.
+///
+/// Both credentials are optional at the type level (so the worker still boots
+/// against an unauthenticated fixture endpoint), but real TxLINE data APIs
+/// require both. See [`fetch_txline_response`] for the renewal policy.
+async fn send_stream_request(cfg: &EdgeConfig, jwt: Option<&str>) -> Result<Response> {
+    let mut req = Request::new(&cfg.txline_stream_url, Method::Get)?;
+    attach_txline_headers(
+        &mut req,
+        jwt,
+        cfg.txline_api_token.as_ref().map(|s| s.as_str()),
+    )?;
+    Fetch::Request(req).send().await
+}
+
+/// Attach the SSE + TxLINE auth headers to an outbound request.
+///
+/// Extracted as a helper so the full header set is documented in one place
+/// and easy to audit against the TxLINE "Access Flow" reference. Header names
+/// are lowercase per the existing convention and the HTTP/2 requirement.
+fn attach_txline_headers(
+    req: &mut Request,
+    jwt: Option<&str>,
+    api_token: Option<&str>,
+) -> Result<()> {
+    let h = req.headers_mut()?;
+    h.set("accept", "text/event-stream")?;
+    h.set("cache-control", "no-cache")?;
+    // TxLINE 104-feed gateway recognises this hint and prefers the premium
+    // TxOdds reference line in the response.
+    h.set("x-txline-source", "txodds-premium")?;
+    if let Some(jwt) = jwt {
+        h.set("authorization", &format!("Bearer {jwt}"))?;
+    }
+    // The persistent API token activated via `/api/token/activate`. Required
+    // alongside the Guest JWT for every data request.
+    if let Some(token) = api_token {
+        h.set("x-api-token", token)?;
+    }
+    Ok(())
+}
+
+/// Surface a non-2xx [`Response`] as a [`worker::Error`].
+fn require_2xx(resp: Response) -> Result<Response> {
     let status = resp.status_code();
     if !(200..300).contains(&status) {
         return Err(worker::Error::from(format!(
@@ -105,6 +163,60 @@ pub async fn fetch_txline_response(cfg: &EdgeConfig) -> Result<Response> {
         )));
     }
     Ok(resp)
+}
+
+/// Renew the TxLINE Guest JWT by calling `POST /auth/guest/start`.
+///
+/// `/auth/guest/start` is unauthenticated (documented "Access Flow" step 1)
+/// and returns a fresh Guest JWT valid for the standard short TTL. The body
+/// shape is `{ "token": "<jwt>" }` — see [`parse_guest_jwt_response`].
+///
+/// # Errors
+/// Returns a [`worker::Error`] if the request fails, the response is non-2xx,
+/// the body cannot be read as text, or the body is not the expected JSON
+/// shape.
+async fn renew_guest_jwt(auth_url: &str) -> Result<String> {
+    let req = Request::new(auth_url, Method::Post)?;
+    // `Response::text` takes `&mut self`, so the binding must be mutable.
+    let mut resp = Fetch::Request(req).send().await?;
+    let status = resp.status_code();
+    if !(200..300).contains(&status) {
+        return Err(worker::Error::from(format!(
+            "TxLINE guest JWT renewal failed: HTTP {status}"
+        )));
+    }
+    let body = resp.text().await?;
+    parse_guest_jwt_response(&body)
+}
+
+/// Extract the `token` field from a `/auth/guest/start` JSON response.
+///
+/// Pure helper extracted from [`renew_guest_jwt`] so the wire-format handling
+/// is unit-testable without the Workers runtime. The response is
+/// `{ "token": "<jwt>" }`; we tolerate extra fields (expiry, scope, etc.) the
+/// server may add without notice.
+///
+/// # Errors
+/// Returns a [`worker::Error`] if the body is not valid JSON or does not
+/// contain a non-empty string `token` field.
+fn parse_guest_jwt_response(body: &str) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct GuestStart {
+        token: String,
+    }
+
+    let parsed: GuestStart = serde_json::from_str(body).map_err(|e| {
+        worker::Error::from(format!(
+            "TxLINE guest JWT response was not the expected `{{token}}` shape: {e}"
+        ))
+    })?;
+    let trimmed = parsed.token.trim();
+    if trimmed.is_empty() {
+        return Err(worker::Error::from(
+            "TxLINE guest JWT response contained an empty `token` field",
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Parse a response body into validated packets, trying SSE framing first and
@@ -407,6 +519,50 @@ mod tests {
 
     fn frame_json(market: &str, tx: f64, on: f64) -> String {
         format!(r#"{{"market_id":"{market}","txodds_line":{tx},"onchain_line":{on}}}"#)
+    }
+
+    // ---- parse_guest_jwt_response (TxLINE auth renewal) -------------------
+
+    #[test]
+    fn guest_jwt_response_parses_token_field() {
+        let body = r#"{"token":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJndWVzdCJ9.sig"}"#;
+        assert_eq!(
+            parse_guest_jwt_response(body).unwrap(),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJndWVzdCJ9.sig"
+        );
+    }
+
+    #[test]
+    fn guest_jwt_response_tolerates_extra_fields() {
+        // The server may add expiry/scope metadata alongside the token.
+        let body = r#"{"token":"abc.def.ghi","expiresIn":300,"scope":"guest"}"#;
+        assert_eq!(parse_guest_jwt_response(body).unwrap(), "abc.def.ghi");
+    }
+
+    #[test]
+    fn guest_jwt_response_trims_whitespace_around_token() {
+        let body = r#"{"token":"  trimmed-token  "}"#;
+        assert_eq!(parse_guest_jwt_response(body).unwrap(), "trimmed-token");
+    }
+
+    #[test]
+    fn guest_jwt_response_rejects_missing_token_field() {
+        let body = r#"{"expiresIn":300}"#;
+        let err = parse_guest_jwt_response(body).unwrap_err();
+        assert!(format!("{err}").contains("expected"));
+    }
+
+    #[test]
+    fn guest_jwt_response_rejects_empty_token() {
+        let body = r#"{"token":"  "}"#;
+        let err = parse_guest_jwt_response(body).unwrap_err();
+        assert!(format!("{err}").contains("empty"));
+    }
+
+    #[test]
+    fn guest_jwt_response_rejects_non_json_body() {
+        let err = parse_guest_jwt_response("not json").unwrap_err();
+        assert!(format!("{err}").contains("expected"));
     }
 
     // ---- normalise_frame / validation --------------------------------------

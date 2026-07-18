@@ -53,7 +53,11 @@
   // not from code). Mark as secrets via `wrangler secret put <NAME>` where
   // noted.
   "vars": {
-    "TXLINE_STREAM_URL": "https://txline.example.com/v1/world-cup/sse",
+    // Devnet odds stream (matches the deployed devnet hedge_program). The auth
+    // host (`https://txline-dev.txodds.com`) is derived from this URL by the
+    // config layer so the worker can renew the Guest JWT via
+    // `/auth/guest/start` on the same host.
+    "TXLINE_STREAM_URL": "https://txline-dev.txodds.com/api/odds/stream",
     "SOLANA_PROGRAM_ID": "FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh",
     // Risk personality defaults; overridable per deployment.
     "EMA_ALPHA": "0.18",
@@ -64,7 +68,13 @@
   },
 
   // Secrets (do NOT commit real values — set with `wrangler secret put`):
-  //   TXLINE_TOKEN           — bearer token for the TxLINE SSE feed
+  //   TXLINE_TOKEN             — TxLINE Guest JWT (`Authorization: Bearer`),
+  //                              obtained from POST /auth/guest/start. Short-
+  //                              lived; the worker renews it on `401`.
+  //   TXLINE_API_TOKEN         — TxLINE API token (`X-Api-Token`), obtained
+  //                              from POST /api/token/activate after the
+  //                              on-chain `subscribe` tx. Persistent across
+  //                              Guest JWT renewals.
   //   SOLANA_INTENT_BROKER_URL — relayer/signer endpoint for EXECUTE_HEDGE intents
 
   "observability": {

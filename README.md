@@ -73,6 +73,17 @@ splits inside multi-byte UTF-8). The legacy batch path (`poll_txline` /
 `run_tick`) is retained as the testable baseline; `POST /evaluate` pushes bypass
 Layer 1 entirely and feed a single packet straight to the brain.
 
+**Two-credential auth + JWT renewal.** TxLINE's documented access flow requires
+*two* credentials on every data request: the time-limited **Guest JWT** as
+`Authorization: Bearer` and the persistent **API token** (activated on-chain
+via `/api/token/activate`) as `X-Api-Token`. `fetch_txline_response` attaches
+both. Because the Guest JWT is short-lived, a cold isolate may start with an
+already-expired seed (`TXLINE_TOKEN`); on `HTTP 401` the worker renews the JWT
+in place by calling `POST /auth/guest/start` on the host derived from
+`TXLINE_STREAM_URL`, then retries the stream request once with the same API
+token. The renewal is one-shot per tick (no retry loop); a second `401` surfaces
+as a hard error so a broken activation is never silently masked.
+
 ### Layer 2 — Brain (`katgpt-core`, adapter in `edge-worker/src/brain.rs`)
 A 7-layer gated MLP (`HeptaLayerComposition`, widths `[5,8,8,8,8,8,8,2]`) runs a
 forward pass over five normalized features: `txodds`, `onchain`, `spread_delta`,
@@ -193,7 +204,8 @@ passed per-call.
 
 Required vars (in `wrangler.jsonc`):
 
-    TXLINE_STREAM_URL     TxLINE SSE endpoint
+    TXLINE_STREAM_URL     TxLINE SSE endpoint (e.g. https://txline-dev.txodds.com/api/odds/stream)
+                          The matching /auth/guest/start host is derived from this URL.
     SOLANA_PROGRAM_ID     target program id for hedge intents
 
 Optional risk knobs (defaults shown):
@@ -207,7 +219,12 @@ Optional risk knobs (defaults shown):
 
 Secrets (set with `wrangler secret put`, never committed):
 
-    TXLINE_TOKEN              bearer token for the TxLINE feed
+    TXLINE_TOKEN              TxLINE Guest JWT (Authorization: Bearer header). Time-limited;
+                              obtained from POST /auth/guest/start on the matching host. The
+                              worker renews it automatically on HTTP 401 using the derived host.
+    TXLINE_API_TOKEN          TxLINE API token (X-Api-Token header). Persistent across JWT
+                              renewals; obtained from POST /api/token/activate after the
+                              on-chain subscribe transaction confirms.
     SOLANA_INTENT_BROKER_URL  relayer/signer endpoint for EXECUTE_HEDGE intents
 
 KV binding:

@@ -19,8 +19,19 @@ use worker::{Env, Error, Result};
 pub struct EdgeConfig {
     /// Layer 1 — TxLINE SSE endpoint polled by the ingestion layer.
     pub txline_stream_url: String,
-    /// Layer 1 — bearer token for the TxLINE feed (`None` ⇒ unauthenticated).
+    /// Layer 1 — TxLINE Guest JWT used as the `Authorization: Bearer` header
+    /// (`None` ⇒ unauthenticated). Time-limited; [`Self::txline_auth_url`]
+    /// is used to renew it on `401` via `/auth/guest/start`.
     pub txline_token: Option<Secret>,
+    /// Layer 1 — TxLINE API token activated via `/api/token/activate`, sent as
+    /// the `X-Api-Token` header. Persistent across Guest JWT renewals.
+    pub txline_api_token: Option<Secret>,
+    /// Layer 1 — absolute URL of the `/auth/guest/start` endpoint on the
+    /// same TxLINE host as [`Self::txline_stream_url`]. Derived once at
+    /// config build time by [`derive_txline_auth_url`] so the ingestion
+    /// layer can renew the Guest JWT without re-parsing the stream URL on
+    /// every tick.
+    pub txline_auth_url: String,
     /// Layer 3 — relayer / signer endpoint for `EXECUTE_HEDGE` intents
     /// (`None` ⇒ intents are recorded but not dispatched on-chain).
     pub solana_intent_broker_url: Option<Secret>,
@@ -68,7 +79,13 @@ impl EdgeConfig {
         let txline_stream_url = required_var(env, "TXLINE_STREAM_URL")?;
         let solana_program_id = required_var(env, "SOLANA_PROGRAM_ID")?;
 
+        // Derive the matching `/auth/guest/start` URL from the stream URL so
+        // the operator only configures the data endpoint; the auth host is
+        // always the same TxLINE host (documented invariant of the API).
+        let txline_auth_url = derive_txline_auth_url(&txline_stream_url);
+
         let txline_token = optional_secret(env, "TXLINE_TOKEN")?;
+        let txline_api_token = optional_secret(env, "TXLINE_API_TOKEN")?;
         let solana_intent_broker_url = optional_secret(env, "SOLANA_INTENT_BROKER_URL")?;
 
         let persona = parse_persona(&optional_var(env, "PERSONA")?)?;
@@ -85,6 +102,8 @@ impl EdgeConfig {
         Ok(Self {
             txline_stream_url,
             txline_token,
+            txline_api_token,
+            txline_auth_url,
             solana_intent_broker_url,
             solana_program_id,
             persona,
@@ -98,6 +117,38 @@ impl EdgeConfig {
 /// field, so a single env miss doesn't perturb the documented baseline.
 fn default_risk() -> RiskParams {
     RiskParams::default()
+}
+
+/// Derive the `/auth/guest/start` URL from a TxLINE data endpoint.
+///
+/// TxLINE serves both data and auth from the same host (documented invariant
+/// of the access flow), so given a stream URL like
+/// `https://txline-dev.txodds.com/api/odds/stream` we strip the path to the
+/// origin and append `/auth/guest/start`. Used by [`EdgeConfig::from_env`] so
+/// the operator never configures the auth URL separately and the ingestion
+/// layer can renew an expired Guest JWT without a second binding.
+///
+/// Behaviour:
+/// - Input with a path (`scheme://host[:port]/...`) → `scheme://host[:port]/auth/guest/start`
+/// - Input with no path (`scheme://host[:port]`) → `scheme://host[:port]/auth/guest/start`
+/// - Input without `://` falls back to appending `/auth/guest/start` after
+///   trimming any trailing slash (defensive; `TXLINE_STREAM_URL` is required
+///   and is always absolute in practice).
+#[must_use]
+pub(crate) fn derive_txline_auth_url(stream_url: &str) -> String {
+    let Some(scheme_end) = stream_url.find("://") else {
+        let base = stream_url.trim_end_matches('/');
+        return format!("{base}/auth/guest/start");
+    };
+    // Search for the first `/` after the scheme separator — that marks the
+    // start of the path. Everything before it is the origin
+    // (`scheme://host[:port]`).
+    let after_scheme = scheme_end + 3;
+    let origin = match stream_url[after_scheme..].find('/') {
+        Some(path_offset) => &stream_url[..after_scheme + path_offset],
+        None => stream_url,
+    };
+    format!("{origin}/auth/guest/start")
 }
 
 fn required_var(env: &Env, name: &str) -> Result<String> {
@@ -168,5 +219,41 @@ mod tests {
         );
         assert_eq!(parse_persona("Defensive").unwrap(), RiskPersona::Defensive);
         assert!(parse_persona("rouge").is_err());
+    }
+
+    #[test]
+    fn derive_auth_url_strips_path_under_api() {
+        // Devnet odds stream (the canonical hackathon configuration).
+        assert_eq!(
+            derive_txline_auth_url("https://txline-dev.txodds.com/api/odds/stream"),
+            "https://txline-dev.txodds.com/auth/guest/start"
+        );
+    }
+
+    #[test]
+    fn derive_auth_url_handles_origin_only() {
+        // No path component — origin is the entire string.
+        assert_eq!(
+            derive_txline_auth_url("https://txline.txodds.com"),
+            "https://txline.txodds.com/auth/guest/start"
+        );
+    }
+
+    #[test]
+    fn derive_auth_url_preserves_port() {
+        assert_eq!(
+            derive_txline_auth_url("http://localhost:8787/api/odds/stream"),
+            "http://localhost:8787/auth/guest/start"
+        );
+    }
+
+    #[test]
+    fn derive_auth_url_falls_back_for_no_scheme() {
+        // Defensive path: a non-absolute stream URL still produces something
+        // downstream code can call without panicking.
+        assert_eq!(
+            derive_txline_auth_url("local-api/"),
+            "local-api/auth/guest/start"
+        );
     }
 }
