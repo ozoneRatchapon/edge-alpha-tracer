@@ -38,10 +38,13 @@ and where the hard scope boundaries sit.
 - **Weights are deterministically seeded, not trained.** Reproducibility across
   native tests and the Wasm target is a hard requirement; online EMA-feedback
   bias adaptation happens per tick at runtime.
-- **The Solana hook emits signed *intents*, it does not submit on-chain
-  transactions.** Embedding a keypair in a Worker would be a security
+- **The edge Worker emits signed *intents*, it never submits on-chain
+  transactions itself.** Embedding a keypair in a Worker would be a security
   anti-pattern. The edge node is view-only w.r.t. the chain: it produces a
-  blake3 content-addressed intent that an off-chain relayer/signer honors.
+  blake3 content-addressed intent that a separate off-chain relayer/signer
+  (the `relayer` crate) re-verifies and submits. The relayer now exists as a
+  scaffolded crate (see "The off-chain relayer" below); its on-chain program
+  target is a documented placeholder until a real program/IDL is defined.
 - **The sub-second latency advantage comes from the push path
   (`POST /evaluate`), not the cron.** Cloudflare cron has a one-minute floor;
   the scheduled handler is a backstop re-sync of EMA/threshold state, not the
@@ -79,10 +82,13 @@ feature on the next tick.
 
 ### Layer 3 — Execution (`edge-worker/src/execution.rs`)
 Finalizes the intent with a blake3 digest (`intent_id = eit_<hash>`,
-`audit_hash = <hash>` over a canonical little-endian byte encoding), writes the
-audit footprint to the `EDGE_AUDIT` KV namespace *and* the in-memory ring
-(durable trail before dispatch), then POSTs the intent to the configured
-`SOLANA_INTENT_BROKER_URL` only when the action is `EXECUTE_HEDGE`.
+`audit_hash = <hash>` over a canonical little-endian byte encoding shared via
+`katgpt_core::canonical_intent_bytes`), writes the audit footprint to the
+`EDGE_AUDIT` KV namespace *and* the in-memory ring (durable trail before
+dispatch), then POSTs the intent to the configured `SOLANA_INTENT_BROKER_URL`
+only when the action is `EXECUTE_HEDGE`. The canonical byte encoding lives in
+the dependency-light core so the off-chain relayer can reproduce the exact
+digest at verify time without depending on the Worker runtime.
 
 ---
 
@@ -97,17 +103,31 @@ audit footprint to the `EDGE_AUDIT` KV namespace *and* the in-memory ring
     │       ├── lib.rs          index only
     │       ├── math.rs         SplitMix64 PRNG, sigmoid gate, EMA, helpers
     │       ├── heptalayer.rs   composition, per-market brain, domain types
+    │       ├── encoding.rs     canonical byte encoding for cross-crate audit hashing
     │       └── personality.rs  personality_composition feature (risk personas)
-    └── edge-worker/            the workers-rs entry point
-        └── src/
-            ├── lib.rs          fetch + scheduled event handlers, routing
-            ├── config.rs       config-driven env wiring (vars + secrets)
-            ├── ingestion.rs    Layer 1: TxLINE SSE/NDJSON poll + parse
-            ├── brain.rs        Layer 2 adapter: config + cache -> katgpt eval
-            ├── execution.rs    Layer 3: blake3 audit, KV trail, relayer POST
-            ├── pipeline.rs     orchestrator (run_tick / run_single / run_manual)
-            ├── state.rs        single-threaded in-isolate memory cache + audit ring
-            └── types.rs        transport DTOs (HTTP envelopes, SSE frames)
+    ├── edge-worker/            the workers-rs entry point
+    │   └── src/
+    │       ├── lib.rs          fetch + scheduled event handlers, routing
+    │       ├── config.rs       config-driven env wiring (vars + secrets)
+    │       ├── ingestion.rs    Layer 1: TxLINE SSE/NDJSON poll + parse
+    │       ├── brain.rs        Layer 2 adapter: config + cache -> katgpt eval
+    │       ├── execution.rs    Layer 3: blake3 audit, KV trail, relayer POST
+    │       ├── pipeline.rs     orchestrator (run_tick / run_single / run_manual)
+    │       ├── state.rs        single-threaded in-isolate memory cache + audit ring
+    │       └── types.rs        transport DTOs (HTTP envelopes, SSE frames)
+    └── relayer/                off-chain signer/submitter for EXECUTE_HEDGE intents
+        ├── Cargo.toml          solana-sdk/program/client + axum + blake3 + borsh
+        ├── src/
+        │   ├── lib.rs          index only
+        │   ├── types.rs        RelayerError / RelayerResult (typed error surface)
+        │   ├── verify.rs       blake3 audit-hash re-derivation (the security boundary)
+        │   ├── instruction.rs  map verified intent -> pure Solana Instruction
+        │   ├── signer.rs       load keypair from env (never embedded)
+        │   ├── submit.rs       orchestrate verify -> build -> sign -> broadcast
+        │   ├── config.rs       typed env wiring (RELAYER_RPC_URL, RELAYER_BIND, ...)
+        │   ├── server.rs       axum HTTP intake: POST /intent, GET /healthz, /readyz
+        │   └── bin/relayerd.rs the relayerd service binary
+        └── (tests inline per the project convention)
 
 Every file is under 1024 lines. `lib.rs` files are index-only.
 
@@ -132,7 +152,7 @@ Every file is under 1024 lines. `lib.rs` files are index-only.
     # Native: check + clippy + tests
     cargo check --workspace
     cargo clippy --workspace --all-targets
-    cargo test --workspace                       # 90 tests across both crates
+    cargo test --workspace                       # 157 tests across three crates
 
     # The hard constraint: strict Wasm edge compilation
     cargo check --workspace --target wasm32-unknown-unknown
@@ -209,8 +229,77 @@ relayer within the same request.
   opaque "AI mood".
 - The audit hash covers a canonical little-endian byte encoding of the intent's
   fields (not its JSON), so the digest is reproducible bit-for-bit across crate
-  versions, float-formatting, and targets. A relayer re-derives the hash from
-  the structured fields via the same encoding.
+  versions, float-formatting, and targets. The encoding now lives in
+  `katgpt-core` (`canonical_intent_bytes`), so the edge worker at finalize time
+  and the relayer at verify time share a single source of truth rather than
+  duplicating the layout.
+
+---
+
+## The off-chain relayer (`relayer/`)
+
+A native Rust service that consumes the `EXECUTE_HEDGE` intents the edge worker
+POSTs to `SOLANA_INTENT_BROKER_URL`. It is the other half of the edge node's
+view-only contract: the Worker never holds a keypair, so signing and on-chain
+submission happen here, behind a security boundary.
+
+**Security boundary.** `verify::verify_intent` re-derives the blake3 audit hash
+from the canonical byte encoding and refuses any intent whose claimed
+`audit_hash` does not match. The relayer never trusts the edge transport — it
+trusts only the math it can reproduce itself. A tampered `size`, `side`,
+`market_id`, or `nonce` produces a divergent digest and is rejected with a
+non-retriable 400 before any RPC call.
+
+**Pipeline.** `POST /intent` → deserialize → verify → build instruction → fetch
+recent blockhash → sign → broadcast → return the on-chain signature. Verify and
+build are pure and unit-testable without an RPC; only the submit step does I/O.
+
+**Keypair.** Loaded from `RELAYER_KEYPAIR` (base58 of the full 64-byte
+seed+pubkey) or `RELAYER_KEYPAIR_FILE` (path to a Solana CLI `id.json`), never
+embedded. A load failure at startup does not abort: the service boots in
+liveness-only mode, `/readyz` returns 503, and `/intent` refuses traffic until
+the operator fixes the keypair. Error messages are sanitized so the secret
+bytes never appear in logs or HTTP responses.
+
+**On-chain target (placeholder).** The instruction discriminator (`EAT-HEDG`)
+and Borsh args layout in `instruction.rs` are a documented placeholder: there
+is no deployed hedge program yet, so the relayer builds against whatever
+`target_program_id` the intent carries. Swapping in a real Anchor program's
+discriminator is a one-constant change; the rest of the crate is agnostic.
+
+**Run.**
+
+    RELAYER_RPC_URL=https://api.mainnet-beta.solana.com \
+    RELAYER_KEYPAIR=<base58> \
+    cargo run -p relayer --bin relayerd
+
+### Relayer configuration (from the environment)
+
+Required:
+
+    RELAYER_RPC_URL    Solana JSON-RPC endpoint the submitter broadcasts to
+
+One-of (signer; if absent, boots liveness-only):
+
+    RELAYER_KEYPAIR        base58 of full 64-byte keypair (seed + pubkey)
+    RELAYER_KEYPAIR_FILE   path to a Solana CLI id.json keypair file
+
+Optional:
+
+    RELAYER_BIND   HTTP bind address (default 0.0.0.0:8788)
+    RUST_LOG       tracing filter (default `relayer=info`)
+
+### Relayer HTTP API
+
+    POST /intent    submit one finalized EXECUTE_HEDGE intent (JSON HedgeIntent)
+    GET  /healthz   liveness probe (200 unconditional, {"ok":true})
+    GET  /readyz    readiness probe (200 with signer; 503 without)
+
+Error bodies carry a typed `error` category, a `message`, and a `retriable`
+flag. Request errors (tampered hash, non-hedge action, bad program id) return
+4xx and are never retriable; relayer-state errors (keypair/config) return 500
+and are retriable after operator fix; RPC submit failures return 502 and are
+retriable.
 
 ## License
 
