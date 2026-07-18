@@ -132,7 +132,7 @@ Every file is under 1024 lines. `lib.rs` files are index-only.
     # Native: check + clippy + tests
     cargo check --workspace
     cargo clippy --workspace --all-targets
-    cargo test --workspace                       # 72 tests across both crates
+    cargo test --workspace                       # 90 tests across both crates
 
     # The hard constraint: strict Wasm edge compilation
     cargo check --workspace --target wasm32-unknown-unknown
@@ -182,12 +182,15 @@ KV binding:
 
 All responses use a uniform `Envelope<T>` shape: `{ ok, result, error, ts_ms }`.
 
-    GET  /health    liveness probe ("ok")
-    GET  /          build/version info
-    GET  /state     read-only view of the in-isolate memory cache
-    POST /evaluate  push path: one packet -> Brain -> Execution (lowest latency)
-    POST /tick      manual trigger (optional inline packets; else real TxLINE poll)
-    POST /reset     admin: wipe the in-memory cache (KV trail untouched)
+    GET    /health       liveness probe ("ok")
+    GET    /             build/version info
+    GET    /state        read-only view of the in-isolate memory cache
+    GET    /state/:id    single-market detail (cached verdict + brain state)
+    GET    /audit        recent audit ring (optional `?market=` / `?limit=`)
+    DELETE /state/:id    admin: drop one market from the in-isolate cache (KV trail untouched)
+    POST   /evaluate     push path: one packet -> Brain -> Execution (lowest latency)
+    POST   /tick         manual trigger (optional inline packets; else real TxLINE poll)
+    POST   /reset        admin: wipe the entire in-memory cache (KV trail untouched)
 
 `POST /evaluate` is the lowest-latency path: a feeder pushes one packet, the
 brain evaluates it synchronously, and — if the verdict is `EXECUTE_HEDGE` — the
