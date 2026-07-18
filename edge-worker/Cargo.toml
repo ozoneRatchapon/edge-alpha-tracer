@@ -1,0 +1,46 @@
+[package]
+name = "edge-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Edge-Alpha Tracer Cloudflare Worker — ultra-low-latency cross-market odds validation node (workers-rs, wasm32)"
+
+[lib]
+name = "edge_worker"
+# `cdylib` is what worker-build / wasm-bindgen consume to emit the Worker shim.
+# `rlib` lets the integration tests in `tests/` link against the pure logic.
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[features]
+default = []
+
+[dependencies]
+katgpt-core = { path = "../katgpt-core", features = ["personality_composition"] }
+
+# Cloudflare Workers runtime (pinned to the 0.8 line; latest is 0.8.5, MSRV 1.75).
+worker = "0.8"
+
+# Called out explicitly by the spec; also re-exported by `worker`, but we add it
+# as a direct dependency so `edge_worker::execution` can spawn promises without
+# going through the re-export alias.
+wasm-bindgen-futures = "0.4"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Content-addressed audit footprint hashing for the Execution Intent Layer.
+# Isolated to this crate (not katgpt-core) so the core stays maximally portable.
+blake3 = "1"
+
+[dev-dependencies]
+# Native-only test helpers; never compiled into the wasm payload.
+serde_json = "1"
+
+# NOTE: the release profile is defined once at the workspace root so every member
+# (including the `katgpt-core` dependency) shares identical optimisation flags.
+# Per-member `[profile.*]` sections are ignored by Cargo and would produce a
+# "profiles for the non root package will be ignored" warning.
