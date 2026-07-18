@@ -45,7 +45,7 @@
   "kv_namespaces": [
     {
       "binding": "EDGE_AUDIT",
-      "id": "<replace-with-wrangler-kv-namespace-create-output>"
+      "id": "f122240289254db3b7cf242ecda26aac"
     }
   ],
 
