@@ -1,0 +1,28 @@
+[package]
+name = "katgpt-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Local neuro-symbolic HeptaLayer micro-evaluator for the Edge-Alpha Tracer (pure Rust, serde-only)"
+
+[lib]
+name = "katgpt_core"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Enables risk-personality composition: `RiskPersonability`,
+# `RiskPersona::{Aggressive,Balanced,Defensive}`, and
+# `MarketBrain::with_persona`. When disabled, callers must supply `RiskParams`
+# directly. This keeps the core usable on constrained targets where the
+# personality taxonomy isn't needed.
+personality_composition = []
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+serde_json = "1"
