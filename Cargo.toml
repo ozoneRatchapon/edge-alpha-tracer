@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
 members = ["katgpt-core", "edge-worker", "relayer"]
+# `hedge-program` is a self-contained Anchor project (its own workspace,
+# Anchor.toml, and BPF target). Excluding it keeps the root workspace's
+# native + wasm32 build graph (edge-worker / katgpt-core / relayer) untouched
+# — `cargo check --workspace` and CI step 4 remain green regardless of the
+# Anchor program's state.
+exclude = ["hedge-program"]
 
 [workspace.package]
 version = "0.1.0"
