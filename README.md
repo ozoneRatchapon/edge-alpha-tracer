@@ -165,6 +165,14 @@ Every file is under 1024 lines. `lib.rs` files are index-only.
     npx wrangler dev
     npx wrangler deploy
 
+### CI
+
+GitHub Actions (`.github/workflows/ci.yml`) gates every push and PR on:
+`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`,
+the wasm32 edge check (same exclusions as above), and a `cargo build` of the
+`relayerd` binary. The toolchain pin in `rust-toolchain.toml` is honored
+verbatim — CI never overrides the channel.
+
 The test suite covers: deterministic weight init, sigmoid/EMA numerics, the
 symbolic decision rule, EMA-feedback adaptation drift, persona composition,
 SSE/NDJSON parsing tolerance, validation rejection, blake3 hashing determinism,
