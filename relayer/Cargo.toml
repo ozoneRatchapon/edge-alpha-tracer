@@ -1,0 +1,81 @@
+[package]
+name = "relayer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Edge-Alpha Tracer off-chain relayer/signer — consumes EXECUTE_HEDGE intents, re-verifies the audit hash, signs and submits the on-chain hedge"
+
+[lib]
+path = "src/lib.rs"
+
+# Standalone service binary: reads config from the environment, binds an HTTP
+# endpoint that the edge worker POSTs finalized intents to, and submits signed
+# hedge transactions to Solana.
+[[bin]]
+name = "relayerd"
+path = "src/bin/relayerd.rs"
+
+[features]
+default = []
+
+[dependencies]
+katgpt-core = { path = "../katgpt-core" }
+
+# --- HTTP intake -------------------------------------------------------------
+# axum gives us a minimal async POST /intent handler that deserializes the
+# same JSON body the edge worker's `send_to_broker` produces. tokio is the
+# runtime; hyper is axum's transport.
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+
+# --- Verification ------------------------------------------------------------
+# Re-derive the blake3 audit hash over the *same* canonical byte encoding the
+# edge worker used (shared via `katgpt_core::canonical_intent_bytes`). The
+# relayer refuses any intent whose `audit_hash` does not match its own
+# re-derivation — this is the security boundary between the edge node and the
+# signer.
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# --- Solana client stack -----------------------------------------------------
+# Pinned to a single minor line (2.2 lower-bound; Cargo resolves the latest
+# mutually-compatible 2.x — currently solana-program 2.3.0 / solana-sdk 2.3.1 /
+# solana-client 2.3.13). All three MUST stay on the same major; mixing majors
+# is the classic "two versions of solana-program in the tree" conflict.
+#
+# `solana-program`: Pubkey, Instruction, ProgramId — pure instruction building.
+# `solana-sdk`:      Keypair, Signer, Signature, Transaction — signing.
+# `solana-client`:   RpcClient — sending the signed transaction.
+solana-program = "2.2"
+solana-sdk = "2.2"
+solana-client = "2.2"
+
+# Instruction data is Borsh-serialized to match the on-chain program's
+# `#[derive(BorshSerialize)]` args struct. The discriminator + layout are
+# documented in `instruction.rs` as a reversible placeholder until a real
+# program / IDL exists.
+borsh = "1"
+
+# `bs58` decodes the operator-supplied base58 keypair in `signer.rs` to its raw
+# 64-byte seed+pubkey form, which we then hand to `Keypair::from_bytes`. This
+# avoids depending on any version-specific `Keypair::from_base58_*` constructor
+# (solana-sdk renamed those between minor releases), keeping the parsing path
+# stable across the 2.x SDK line.
+bs58 = "0.5"
+
+# --- Observability & errors --------------------------------------------------
+# `tracing` over `println!`: structured logs with intent_id / signature spans
+# so a production deployment can grep the full lifecycle of one hedge.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+anyhow = "1"
+
+[dev-dependencies]
+# Native-only test helpers; never linked into the deployed binary.
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
