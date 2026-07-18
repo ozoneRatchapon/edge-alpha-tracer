@@ -12,7 +12,20 @@
   "compatibility_date": "2025-10-01",
 
   "build": {
-    "command": "cargo install -q worker-build --locked && cd edge-worker && worker-build --release"
+    // `--no-panic-recovery` is REQUIRED on Rust >= 1.89. worker-build 0.8.5
+    // bundles wasm-bindgen-cli 0.2.126, which by default passes
+    // `--experimental-reset-state-function --force-enable-abort-handler` to
+    // wasm-bindgen (the "panic recovery" machinery, enabled because the
+    // release profile uses `panic = "abort"`). On Rust >= 1.89 the
+    // `--force-enable-abort-handler` catch-wrapper generation emits
+    // `externref table required for catch wrappers`, blocking the bundle.
+    // `--no-panic-recovery` skips both flags (verified empirically against
+    // worker-build 0.8.5 + wasm-bindgen 0.2.126 + Rust 1.96.0). The cost is
+    // that an aborting panic terminates the isolate without the graceful
+    // `set_on_abort` reinit hook -- acceptable for this worker: the pipeline
+    // is per-request stateless apart from the warm brain cache, which a
+    // fresh isolate rebuilds from the next `/evaluate` push.
+    "command": "cargo install -q worker-build --locked && cd edge-worker && worker-build --release --no-panic-recovery"
   },
 
   // Layer 1 — asynchronous polling backstop.
