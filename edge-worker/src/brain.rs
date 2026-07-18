@@ -132,10 +132,9 @@ pub fn decision_to_response(market_id: &str, decision: &Decision) -> EvaluateRes
 #[inline]
 #[must_use]
 pub fn hedge_side_label(side: HedgeSide) -> &'static str {
-    match side {
-        HedgeSide::LongOnchain => "LONG_ONCHAIN",
-        HedgeSide::ShortOnchain => "SHORT_ONCHAIN",
-    }
+    // Delegate to the canonical core encoding so there is a single source of
+    // truth for the wire label (the relayer re-derives audit hashes from it).
+    side.as_str()
 }
 
 #[cfg(test)]

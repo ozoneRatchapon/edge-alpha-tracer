@@ -124,6 +124,23 @@ pub enum HedgeSide {
     ShortOnchain,
 }
 
+impl HedgeSide {
+    /// Stable uppercase wire label for the hedge direction.
+    ///
+    /// This is the canonical encoding used by [`canonical_intent_bytes`] and
+    /// must remain byte-identical across crates and targets: any consumer that
+    /// re-derives an audit hash (the edge worker at finalize time, the relayer
+    /// at verify time) reads this exact string.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HedgeSide::LongOnchain => "LONG_ONCHAIN",
+            HedgeSide::ShortOnchain => "SHORT_ONCHAIN",
+        }
+    }
+}
+
 /// The brain's verdict for one packet. Fully deterministic given the brain's
 /// internal state and the supplied [`RiskParams`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

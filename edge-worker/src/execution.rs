@@ -28,10 +28,14 @@
 use katgpt_core::{Action, AuditSnapshot, HedgeIntent};
 use worker::{Env, Fetch, Headers, Method, Request, RequestInit, Result};
 
-use crate::brain::hedge_side_label;
 use crate::config::EdgeConfig;
 use crate::state::with_cache;
 pub use crate::types::DispatchOutcome;
+
+// The canonical byte encoding now lives in `katgpt-core` so the off-chain
+// relayer can reproduce the exact digest at verify time. Re-exported here to
+// keep this module's public surface stable for callers and tests.
+pub use katgpt_core::canonical_intent_bytes;
 
 /// KV namespace binding that holds the durable audit trail.
 const AUDIT_KV_BINDING: &str = "EDGE_AUDIT";
@@ -60,29 +64,6 @@ pub fn finalize_intent(intent: &mut HedgeIntent) {
 pub fn audit_hash_of(intent: &HedgeIntent) -> String {
     let bytes = canonical_intent_bytes(intent);
     blake3::hash(&bytes).to_hex().to_string()
-}
-
-/// Build the canonical, platform-independent byte encoding used for hashing.
-///
-/// Every multi-byte field is written little-endian over its fixed-width
-/// representation (`u64::to_le_bytes`, `f64::to_bits().to_le_bytes()`), and
-/// string fields are written as raw UTF-8. This is deliberately *not* JSON: we
-/// avoid any dependency on float-formatting stability or map key ordering, so
-/// the digest is reproducible bit-for-bit across crates versions and targets.
-#[must_use]
-pub fn canonical_intent_bytes(intent: &HedgeIntent) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(160);
-    buf.extend_from_slice(intent.market_id.as_bytes());
-    buf.extend_from_slice(intent.target_program_id.as_bytes());
-    buf.extend_from_slice(intent.action.as_str().as_bytes());
-    buf.extend_from_slice(hedge_side_label(intent.side).as_bytes());
-    buf.extend_from_slice(&intent.nonce.to_le_bytes());
-    buf.extend_from_slice(&intent.ts_ms.to_le_bytes());
-    buf.extend_from_slice(&intent.spread_delta.to_bits().to_le_bytes());
-    buf.extend_from_slice(&intent.threshold.to_bits().to_le_bytes());
-    buf.extend_from_slice(&intent.gate.to_bits().to_le_bytes());
-    buf.extend_from_slice(&intent.size.to_bits().to_le_bytes());
-    buf
 }
 
 /// Record an audit snapshot to the durable KV trail and the in-memory ring.
