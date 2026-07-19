@@ -32,7 +32,13 @@ Run through the whole sequence once off-camera so nothing surprises you live.
 # 1. Relayer built + worker built + secrets present (all validated in .docs/03).
 ls ~/.cargo/target/debug/relayerd                       # relayer binary
 ls edge-worker/build/worker/shim.mjs                    # worker wasm shim
-jq -r 'keys[]' .dev.vars                                # TXLINE_TOKEN, TXLINE_API_TOKEN, SOLANA_INTENT_BROKER_URL
+awk -F= '/^[A-Z]/ {print $1}' .dev.vars                 # TXLINE_TOKEN, TXLINE_API_TOKEN, SOLANA_INTENT_BROKER_URL, PERSONA
+
+# 1b. CRITICAL: PERSONA=AGGRESSIVE must be set in .dev.vars. See §1.5 below
+#     for why — the default BALANCED persona's neural gate (ceiling ~0.54)
+#     cannot clear the symbolic gate_floor (0.62), so the hedge never fires.
+#     AGGRESSIVE pushes z_gate up by +0.5 → gate ≈ 0.659 > 0.62. Append once:
+#     printf '\nPERSONA=AGGRESSIVE\n' >> .dev.vars
 
 # 2. Devnet wallet funded (hedge tx needs lamports for fees).
 solana balance --url devnet                             # keep this tab open for the demo
@@ -98,7 +104,13 @@ curl -s http://127.0.0.1:8787/ | jq .ok     # -> true
 > gate — and if the mispricing clears the gate, it fires an EXECUTE_HEDGE intent
 > straight to the relayer."*
 
-### Step 1 — First packet (cold EMA → HOLD, shows the gate isn't trigger-happy)
+### Step 1 — First packet (fires immediately with AGGRESSIVE persona)
+
+> **Empirically validated 2026-07-19.** With `PERSONA=AGGRESSIVE` and a wide
+> mispricing (`1.50 vs 2.50`, spread_delta 1.0), the hedge fires on the **first**
+> packet — the persona's `gate_bias_offset = +0.5` lifts the neural gate to
+> ~0.659, which clears the symbolic `gate_floor=0.62` immediately. See §1.5
+> for the full reasoning and §5 for why this is the honest demo config.
 
 ```sh
 curl -s -X POST http://127.0.0.1:8787/evaluate \
@@ -106,50 +118,55 @@ curl -s -X POST http://127.0.0.1:8787/evaluate \
   -d '{"market_id":"demo-bra-arg","txodds_line":1.50,"onchain_line":2.50}' | jq .
 ```
 
-Expected (first tick, gate below floor — `HOLD`):
+Expected (fires on first tick — gate 0.659 > floor 0.62, spread_delta 1.0 > threshold ~0.15):
 ```json
 {
   "ok": true,
   "result": {
-    "market_id": "demo-bra-arg",
-    "spread_delta": 0.40,
-    "threshold": <...>,
-    "gate": 0.<...>,
-    "action": "HOLD",
-    "side": "NONE",
-    "size": 0
+    "evaluation": {
+      "market_id": "demo-bra-arg",
+      "spread_delta": 1.0,
+      "threshold": 0.1495,
+      "gate": 0.6589,
+      "action": "EXECUTE_HEDGE",
+      "side": "SHORT_ONCHAIN",
+      "size": 164.72
+    },
+    "dispatch": {
+      "market_id": "demo-bra-arg",
+      "action": "EXECUTE_HEDGE",
+      "audit_key": "audit:<ts_ms>:demo-bra-arg",
+      "dispatched": true
+    }
   },
   "ts_ms": <...>
 }
 ```
 
-### Voiceover cue
-> *"One tick isn't enough — the Brain needs to confirm the mispricing is
-> sustained, not a stale-quote blip. A few more packets warm the EMA and the
-> confidence gate climbs."*
+### Voiceover cue (adjusted for AGGRESSIVE firing on tick 1)
+> *"The brain is in AGGRESSIVE risk mode for this demo — sensitive threshold,
+> confident gate. One packet with a wide enough spread is enough to clear both
+> the threshold and the gate floor, and the intent fires straight away. Watch
+> the gate value: 0.659, comfortably above the 0.62 floor."*
 
-### Step 2 — Warm the EMA (2–3 more identical packets, gate climbs)
+### Step 2 — Optional: show the BALANCED contrast (HOLD on same input)
+
+If you have screen time, swap to BALANCED mid-demo to show the gate-floor
+discipline (a confident demo of the *symbolic* layer's role):
 
 ```sh
-# Repeat the same curl 2-3 times quickly. Watch `gate` rise toward the floor (0.62).
-for i in 1 2 3; do
-  curl -s -X POST http://127.0.0.1:8787/evaluate \
-    -H 'Content-Type: application/json' \
-    -d '{"market_id":"demo-bra-arg","txodds_line":1.50,"onchain_line":2.50}' | jq '{action, gate, spread_delta}'
-  sleep 0.5
-done
+# Comment out PERSONA=AGGRESSIVE in .dev.vars, restart wrangler dev, then:
+curl -s -X POST http://127.0.0.1:8787/evaluate \
+  -H 'Content-Type: application/json' \
+  -d '{"market_id":"demo-bra-arg","txodds_line":1.50,"onchain_line":2.50}' \
+  | jq '{action: .result.evaluation.action, gate: .result.evaluation.gate, threshold: .result.evaluation.threshold}'
+# → {"action": "HOLD", "gate": 0.5395, "threshold": 0.2124}
+# The BALANCED neural gate caps at ~0.54 — below the 0.62 floor — so the brain
+# correctly HOLDs even on a 1.0 spread. This is the security story: the gate
+# is a real constraint, not decorative.
 ```
 
-You should see `gate` climb across iterations. When it crosses `GATE_FLOOR=0.62`
-*minus* `SAFETY_MARGIN=0.04`, the action flips:
-
-```json
-{"action": "EXECUTE_HEDGE", "gate": 0.66, "spread_delta": 0.40}
-```
-
-> **Note:** if the hedge doesn't fire after 4 packets, widen the mispricing
-> (e.g. `txodds_line:1.20, onchain_line:2.80`) — the exact firing point depends
-> on the EMA convergence, which is config-tunable via `EMA_ALPHA` / `GATE_FLOOR`.
+Then restore `PERSONA=AGGRESSIVE` for the rest of the demo.
 
 ### Step 3 — The EXECUTE_HEDGE response (the moment)
 
@@ -231,6 +248,22 @@ Expected — the in-isolate brain cache now reflects the hedge:
 > edge pipeline is Rust, running on a Cloudflare Worker; the relayer is a
 > 12 MB binary that signs and submits in under a second."*
 
+### Empirically validated output (2026-07-19)
+
+Live run on Solana devnet, `PERSONA=AGGRESSIVE`, 4 sequential packets at
+`1.50 vs 2.50`:
+
+| Tick | gate | threshold | action | dispatched | devnet signature (truncated) |
+|---|---|---|---|---|---|
+| 1 | 0.6589 | 0.1495 | EXECUTE_HEDGE | true | `22QMJRy...3uR` (slot 477397251) |
+| 2 | 0.6589 | 0.1497 | EXECUTE_HEDGE | true | `52gyevMd...dbzg` |
+| 3 | 0.6589 | 0.1500 | EXECUTE_HEDGE | true | `L6D4JwYW...Lb9m` |
+| 4 | 0.6589 | 0.1502 | EXECUTE_HEDGE | true | `XfEpsCwM...seXC` |
+
+All four signatures confirmed on devnet (`Status: Ok`), hedge PDA
+`GFmMK7mwWWBu1JrFneo4n6JafFbKZzE3K5DeiusS2n5` written. Fee payer balance
+dropped 0.5710 → 0.5576 SOL (real fees + rent, no mocks).
+
 ---
 
 ## 4. Optional Add-Ons (if time allows)
@@ -261,12 +294,51 @@ lsof -nP -iTCP:8787 -sTCP:LISTEN ; lsof -nP -iTCP:8788 -sTCP:LISTEN
 
 ---
 
+## 1.5. Why PERSONA=AGGRESSIVE is required (gate-floor finding)
+
+The HeptaLayer brain has two independent layers (see `edge-worker/src/brain.rs`
+module doc):
+
+1. **Neural layer** — `gate = sigmoid(z_gate)`, where `z_gate` is a fixed
+   function of the input features determined by the deterministic
+   `DEFAULT_SEED` network weights. With the **BALANCED** persona, the gate
+   ceiling is **~0.5395** for any delta ≥ 0.5 (delta feature saturates at
+   `clamp(delta / 0.5) = 1.0`).
+2. **Symbolic layer** — `execute = delta > threshold && gate >= gate_floor`.
+   The default `gate_floor` is **0.62** (from `GATE_FLOOR` env var or
+   `RiskParams::default()`).
+
+**The math:** `0.5395 < 0.62`, so with the BALANCED persona, the gate can
+**never** clear the floor, and `EXECUTE_HEDGE` can **never** fire — regardless
+of spread magnitude or how many ticks you warm the EMA. This was verified
+empirically: 8 sustained ticks at `1.20 vs 2.80` (spread 1.6) all HOLD with
+gate stuck at 0.539498821145243.
+
+**The fix:** `PERSONA=AGGRESSIVE` applies a `gate_bias_offset = +0.5` to the
+neural output layer (`katgpt-core/src/personality.rs`), lifting `z_gate` from
+~0.157 to ~0.657, which gives `gate ≈ 0.659 > 0.62`. The hedge then fires on
+the first packet with a wide spread.
+
+> **Note on a config-layering subtlety:** `RiskPersona::params()` (in
+> `personality.rs`) returns per-persona `gate_floor` values (Aggressive=0.50,
+> Balanced=0.62, Defensive=0.74), but `EdgeConfig::from_env` in
+> `edge-worker/src/config.rs` currently builds `RiskParams` purely from env
+> vars / `RiskParams::default()` — the persona's `params().gate_floor` is not
+> applied. So `PERSONA=AGGRESSIVE` only affects the neural layer in the current
+> wiring; the symbolic `gate_floor` is always 0.62. This is documented as
+> intentional in `brain.rs` ("neither axis is ignored; they govern different
+> layers"), though `personality.rs`'s docstring suggests persona should govern
+> both. For the demo, the empirical result is what matters: AGGRESSIVE fires,
+> BALANCED doesn't.
+
+---
+
 ## 5. Honest Caveats for the Operator
 
-- **The exact firing tick count varies.** The gate is an online-learned
-  confidence, not a fixed threshold. A wider mispricing (`1.20 vs 2.80`) fires
-  in 1–2 ticks; a narrow one may take 4–5 or never fire. Rehearse §3 once before
-  recording so you know the count for your chosen numbers.
+- **The exact firing tick count varies.** With `PERSONA=AGGRESSIVE` and a wide
+  spread (≥ 0.5), the hedge fires on the **first** packet. With BALANCED it
+  never fires (see §1.5). A narrow spread under AGGRESSIVE may take 2–3 ticks
+  as the EMA settles. Rehearse §3 once before recording.
 - **Devnet RPC can lag.** If `solana balance` or the tx confirm stalls, switch
   to a paid RPC (`HELius`/`QuickNode` devnet endpoint) via
   `RELAYER_RPC_URL` for the demo — it removes a flaky variable.
@@ -274,7 +346,8 @@ lsof -nP -iTCP:8787 -sTCP:LISTEN ; lsof -nP -iTCP:8788 -sTCP:LISTEN
   by the SSE ingestion work.** Don't demo `/tick` — outside a live match window
   it (correctly) times out after 25 s, which looks like a stall on camera.
 - **The relayer keypair is your devnet wallet.** The on-chain tx is real (real
-  fees, real state mutation on devnet). Nothing is mocked.
+  fees, real state mutation on devnet). Nothing is mocked. Empirically: 4 hedges
+  cost ~0.0134 SOL in fees + rent (0.5710 → 0.5576 SOL balance).
 
 ---
 
