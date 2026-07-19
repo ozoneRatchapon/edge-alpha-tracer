@@ -270,9 +270,16 @@ impl MemoryCache {
             .collect();
         views.sort_by(|a, b| a.market_id.cmp(&b.market_id));
 
+        // `gate_floor` and `program_id` are config-derived, not cache-derived.
+        // Left at their zero/empty defaults here; the `/state` route layer in
+        // `lib.rs` overwrites them from the active `EdgeConfig` before
+        // serializing. This keeps the cache layer config-free (see the doc on
+        // `StateResponse` in `types.rs`).
         StateResponse {
             markets: views,
             audit_buffered: self.audit_ring.len(),
+            gate_floor: 0.0,
+            program_id: String::new(),
         }
     }
 }

@@ -53,8 +53,8 @@ mod types;
 
 use serde::{Deserialize, Serialize};
 use worker::{
-    console_error, console_log, Context, Date, Env, Method, Request, Response, Result,
-    ScheduleContext, ScheduledEvent,
+    console_error, console_log, console_warn, Context, Date, Env, Method, Request, Response,
+    Result, ScheduleContext, ScheduledEvent,
 };
 
 use brain::{decision_to_response, request_to_packet};
@@ -177,8 +177,25 @@ async fn route(req: &mut Request, env: &Env, ts: u64) -> Result<Response> {
         "/" if method == Method::Get => envelope_ok(info_payload(), ts),
 
         "/state" if method == Method::Get => {
-            // Read-only: no config needed, no pipeline work, no mutation.
-            let view = snapshot_state();
+            // Read-only: no pipeline work, no mutation. Best-effort config
+            // merge so a misconfigured worker (missing required env) still
+            // serves a usable monitoring endpoint — the dashboard's own
+            // fallback handles an unset `gate_floor`/`program_id`. This is a
+            // deliberate softening of the `/evaluate` + `/tick` pattern (both
+            // hard-fail on config errors) because `/state` is the operator's
+            // window into a broken worker, not a hedge path.
+            let mut view = snapshot_state();
+            match EdgeConfig::from_env(env) {
+                Ok(cfg) => {
+                    view.gate_floor = cfg.risk.gate_floor;
+                    view.program_id = cfg.solana_program_id;
+                }
+                Err(err) => {
+                    console_warn!(
+                        "state view served with default gate_floor/program_id — EdgeConfig load failed: {err}"
+                    );
+                }
+            }
             envelope_ok(view, ts)
         }
 
