@@ -214,9 +214,16 @@ async fn route(req: &mut Request, env: &Env, ts: u64) -> Result<Response> {
         }
 
         "/tick" if method == Method::Post => {
-            // Manual trigger. An empty body falls through to a real TxLINE poll
-            // (useful for operator-driven backstop runs outside the cron).
-            let body: TickRequest = req.json().await?;
+            // Manual trigger. An empty body — or `{}` — falls through to a
+            // real TxLINE poll (useful for operator-driven backstop runs
+            // outside the cron). A non-empty body is parsed as a `TickRequest`
+            // carrying caller-supplied packets. Reading the body as text first
+            // and inspecting its length avoids the `req.json()` "failed to get
+            // JSON for body value" error on a truly empty body (the JS fetch
+            // API rejects `JSON.parse("")` even though `TickRequest` has only
+            // `#[serde(default)]` fields).
+            let body_text = req.text().await?;
+            let body: TickRequest = parse_tick_body(&body_text)?;
             let cfg = EdgeConfig::from_env(env)?;
             let report = run_manual_tick(env, &cfg, body).await?;
             envelope_ok(report, ts)
@@ -261,6 +268,29 @@ fn envelope_ok<T: Serialize>(value: T, ts: u64) -> Result<Response> {
 fn envelope_err(message: impl Into<String>, status: u16, ts: u64) -> Result<Response> {
     let body = Envelope::<serde_json::Value>::err(message, ts);
     Response::from_json(&body).map(|r| r.with_status(status))
+}
+
+/// Parse a `POST /tick` body into a [`TickRequest`].
+///
+/// Extracted from the `/tick` route handler so the empty-body fallback is
+/// unit-testable without spinning up a Workers `Request`/`Env`. Behaviour:
+/// - truly empty (or whitespace-only) body ⇒ [`TickRequest::default`] — the
+///   manual-poll-with-no-packets case. This is the fix for the original
+///   `req.json()` 500 on a truly empty body (the JS fetch API rejects
+///   `JSON.parse("")` even though `TickRequest` has only `#[serde(default)]`
+///   fields; `{}` works, but a raw empty POST does not).
+/// - any non-empty body ⇒ parsed as `TickRequest` JSON; a malformed payload
+///   surfaces as a [`worker::Error`] carrying the underlying serde message so
+///   the operator sees `400 invalid /tick body: ...` rather than a generic 500.
+fn parse_tick_body(body_text: &str) -> Result<TickRequest> {
+    if body_text.trim().is_empty() {
+        return Ok(TickRequest::default());
+    }
+    serde_json::from_str(body_text).map_err(|e| {
+        worker::Error::from(format!(
+            "invalid /tick body: expected TickRequest JSON ({e})"
+        ))
+    })
 }
 
 /// `GET /` info payload — crate identity only, no runtime secrets.
@@ -457,5 +487,59 @@ mod tests {
             market: None,
         };
         assert_eq!(q.effective_limit(), 0);
+    }
+
+    // --- parse_tick_body ----------------------------------------------------
+    //
+    // The empty-body fallback is the fix for issue 002's "trivial bug": a
+    // truly empty POST /tick body used to 500 because `req.json()` rejects
+    // `JSON.parse("")`. The route now reads text first and maps empty →
+    // `TickRequest::default()`, which `run_manual_tick` then treats as a
+    // real TxLINE poll. The cases below lock that contract in.
+
+    #[test]
+    fn parse_tick_body_empty_string_yields_default() {
+        let body = parse_tick_body("").unwrap();
+        assert_eq!(body, TickRequest::default());
+        assert!(body.packets.is_empty());
+    }
+
+    #[test]
+    fn parse_tick_body_whitespace_only_yields_default() {
+        // A body of pure whitespace (spaces, tabs, newlines) is treated the
+        // same as truly empty — `curl -X POST /tick` with no `-d` flag sends
+        // an empty Content-Length: 0 body, but some clients pad with
+        // whitespace; both should fall through to the default poll.
+        let body = parse_tick_body("   \n\t  ").unwrap();
+        assert_eq!(body, TickRequest::default());
+    }
+
+    #[test]
+    fn parse_tick_body_empty_json_object_yields_default() {
+        // `{}` deserialises cleanly via `#[serde(default)]` on every field of
+        // `TickRequest` — this is the originally-documented "empty body"
+        // shape and continues to work.
+        let body = parse_tick_body("{}").unwrap();
+        assert_eq!(body, TickRequest::default());
+    }
+
+    #[test]
+    fn parse_tick_body_array_of_packets_round_trips() {
+        // A non-empty manual trigger payload carrying caller-supplied
+        // packets. The pipeline bypasses Layer 1 and evaluates exactly these.
+        let raw = r#"{"packets":[{"market_id":"m1","txodds_line":2.0,"onchain_line":2.1}]}"#;
+        let body = parse_tick_body(raw).unwrap();
+        assert_eq!(body.packets.len(), 1);
+        assert_eq!(body.packets[0].market_id, "m1");
+    }
+
+    #[test]
+    fn parse_tick_body_malformed_json_returns_descriptive_error() {
+        // A non-empty but malformed body must surface as an error carrying
+        // the serde message — not a generic 500 and not a silent default.
+        let err = parse_tick_body("{not valid json").unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("invalid /tick body"), "msg was: {msg}");
+        assert!(msg.contains("TickRequest"), "msg was: {msg}");
     }
 }

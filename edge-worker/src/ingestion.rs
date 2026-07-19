@@ -23,8 +23,13 @@
 //! constraints, so we do not hold an SSE reader open between ticks. The
 //! scheduled cron + per-request pushes provide the polling cadence.
 
+use std::time::Duration;
+
 use katgpt_core::MarketPacket;
-use worker::{Fetch, Method, Request, Response, Result};
+use wasm_bindgen_futures::spawn_local;
+use worker::{
+    console_warn, AbortController, AbortSignal, Delay, Fetch, Method, Request, Response, Result,
+};
 
 use crate::config::EdgeConfig;
 use crate::types::TxLineFrame;
@@ -61,14 +66,71 @@ impl IngestionBatch {
 /// so that this function has no hidden time dependency and the parse path stays
 /// unit-testable.
 ///
+/// # Wall-clock budget
+/// The poll is bounded by [`EdgeConfig::txline_poll_timeout_ms`] via an
+/// [`AbortController`]. If the timer fires before the body read completes
+/// (the silent-SSE case: connection accepted, 200 OK, but no body bytes
+/// arrive because no live odds are flowing), the poll returns an empty
+/// [`IngestionBatch`] rather than hanging indefinitely. Set the timeout to
+/// `0` to disable the bound (local debugging only — production cron has its
+/// own wall-clock limit).
+///
 /// # Errors
 /// Returns a [`worker::Error`] if the outbound fetch fails, the response is
-/// non-2xx, or the body cannot be read as text. Malformed *frames* inside a
-/// 2xx body are NOT errors — they are counted in [`IngestionBatch::skipped`].
+/// non-2xx, or the body cannot be read as text for a reason *other* than the
+/// poll timeout aborting. Malformed *frames* inside a 2xx body are NOT errors
+/// — they are counted in [`IngestionBatch::skipped`]. A timeout-aborted body
+/// read is also NOT an error — it yields an empty batch.
 pub async fn poll_txline(cfg: &EdgeConfig, now_ms: u64) -> Result<IngestionBatch> {
-    let mut resp = fetch_txline_response(cfg).await?;
-    let text = resp.text().await?;
-    Ok(parse_packets_from_text(&text, Some(now_ms)))
+    let timeout_ms = cfg.txline_poll_timeout_ms;
+    if timeout_ms == 0 {
+        // Timeout disabled — original behaviour (may hang on a silent SSE
+        // connection outside live match windows; intended for local debugging
+        // only).
+        let mut resp = fetch_txline_response(cfg, None).await?;
+        let text = resp.text().await?;
+        return Ok(parse_packets_from_text(&text, Some(now_ms)));
+    }
+
+    // Arm an AbortController that fires after `timeout_ms` of wall-clock time.
+    // The controller is moved into a detached timer future; the signal is
+    // borrowed by the fetch and the body read below. If the body arrives
+    // before the timer fires (the common case when events are flowing), the
+    // timer's `Delay` future is dropped when the isolate recycles and its
+    // `PinnedDrop` cancels the underlying `setTimeout` — no leaked timer.
+    let controller = AbortController::default();
+    let signal = controller.signal();
+    let armed_ms = timeout_ms;
+    spawn_local(async move {
+        Delay::from(Duration::from_millis(u64::from(armed_ms))).await;
+        controller.abort();
+    });
+
+    // Fetch + body read under the abort signal. Two failure modes are both
+    // treated as "no data this tick":
+    //  1. Abort fires during the fetch (headers never arrived) — a network
+    //     timeout. The cron/manual poll degrades to an empty batch rather
+    //     than an error cascade.
+    //  2. Abort fires during `.text()` — the silent-SSE case (connection
+    //     accepted, 200 OK, but no body bytes ever arrive). Same treatment.
+    let result: Result<IngestionBatch> = async {
+        let mut resp = fetch_txline_response(cfg, Some(&signal)).await?;
+        let text = resp.text().await?;
+        Ok(parse_packets_from_text(&text, Some(now_ms)))
+    }
+    .await;
+
+    match result {
+        Ok(batch) => Ok(batch),
+        Err(_e) if signal.aborted() => {
+            console_warn!(
+                "edge::poll TxLINE aborted after {timeout_ms}ms \
+                 (silent SSE or slow network); returning empty batch"
+            );
+            Ok(IngestionBatch::default())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Open the outbound SSE connection to TxLINE and verify a 2xx status.
@@ -94,11 +156,20 @@ pub async fn poll_txline(cfg: &EdgeConfig, now_ms: u64) -> Result<IngestionBatch
 /// Returns a [`worker::Error`] if the request cannot be built, the response
 /// is non-2xx (after an optional one-shot renewal), or a required renewal
 /// call itself fails.
-pub async fn fetch_txline_response(cfg: &EdgeConfig) -> Result<Response> {
+/// `signal` — an optional [`AbortSignal`] threaded through to the underlying
+/// `fetch`. When the signal aborts, both the in-flight fetch *and* any
+/// subsequent body read (`.text()`, `.stream()`) error out. Pass `None` for
+/// an unbounded fetch (the original behaviour; used when the timeout is
+/// disabled).
+pub async fn fetch_txline_response(
+    cfg: &EdgeConfig,
+    signal: Option<&AbortSignal>,
+) -> Result<Response> {
     // First attempt with the seed Guest JWT (`cfg.txline_token`). The JWT may
     // already be stale if the isolate was cold for longer than the JWT TTL,
     // in which case the server replies `401` and we renew below.
-    let resp = send_stream_request(cfg, cfg.txline_token.as_ref().map(|s| s.as_str())).await?;
+    let resp =
+        send_stream_request(cfg, cfg.txline_token.as_ref().map(|s| s.as_str()), signal).await?;
     if resp.status_code() != 401 || cfg.txline_api_token.is_none() {
         return require_2xx(resp);
     }
@@ -108,7 +179,7 @@ pub async fn fetch_txline_response(cfg: &EdgeConfig) -> Result<Response> {
     // retry exactly once. Without an API token there is nothing to gain from
     // renewal, so we surface the original `401` via `require_2xx`.
     let fresh_jwt = renew_guest_jwt(&cfg.txline_auth_url).await?;
-    let resp = send_stream_request(cfg, Some(&fresh_jwt)).await?;
+    let resp = send_stream_request(cfg, Some(&fresh_jwt), signal).await?;
     require_2xx(resp)
 }
 
@@ -117,14 +188,25 @@ pub async fn fetch_txline_response(cfg: &EdgeConfig) -> Result<Response> {
 /// Both credentials are optional at the type level (so the worker still boots
 /// against an unauthenticated fixture endpoint), but real TxLINE data APIs
 /// require both. See [`fetch_txline_response`] for the renewal policy.
-async fn send_stream_request(cfg: &EdgeConfig, jwt: Option<&str>) -> Result<Response> {
+/// `signal` — an optional [`AbortSignal`] attached to the outbound `fetch`
+/// via `Fetch::send_with_signal`. When the signal fires, the fetch (including
+/// any in-progress body streaming) is aborted. See [`fetch_txline_response`]
+/// for the timeout policy.
+async fn send_stream_request(
+    cfg: &EdgeConfig,
+    jwt: Option<&str>,
+    signal: Option<&AbortSignal>,
+) -> Result<Response> {
     let mut req = Request::new(&cfg.txline_stream_url, Method::Get)?;
     attach_txline_headers(
         &mut req,
         jwt,
         cfg.txline_api_token.as_ref().map(|s| s.as_str()),
     )?;
-    Fetch::Request(req).send().await
+    match signal {
+        Some(sig) => Fetch::Request(req).send_with_signal(sig).await,
+        None => Fetch::Request(req).send().await,
+    }
 }
 
 /// Attach the SSE + TxLINE auth headers to an outbound request.

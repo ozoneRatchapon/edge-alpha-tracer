@@ -64,7 +64,15 @@
     "ADAPT_LR": "0.05",
     "GATE_FLOOR": "0.62",
     "SAFETY_MARGIN": "0.04",
-    "MAX_HEDGE_SIZE": "250"
+    "MAX_HEDGE_SIZE": "250",
+    // Wall-clock budget (ms) for a single TxLINE SSE poll. Bounds both
+    // `poll_txline` (manual `POST /tick`) and `run_tick_streaming` (the cron
+    // backstop) via an `AbortController`, so a silent-but-open SSE
+    // connection (no live odds flowing outside match windows) cannot wedge
+    // a request indefinitely. Default 25_000 ms — comfortably under the
+    // Workers cron wall-clock limit (30 s free / 5 min paid). Set to 0 to
+    // disable (local debugging only).
+    "TXLINE_POLL_TIMEOUT_MS": "25000"
   },
 
   // Secrets (do NOT commit real values — set with `wrangler secret put`):

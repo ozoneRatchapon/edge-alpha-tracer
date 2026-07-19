@@ -217,6 +217,16 @@ Optional risk knobs (defaults shown):
     MAX_HEDGE_SIZE=250    hard cap on notional hedge size per intent
     PERSONA=BALANCED      AGGRESSIVE | BALANCED | DEFENSIVE
 
+Optional ingestion knobs (defaults shown):
+
+    TXLINE_POLL_TIMEOUT_MS=25000  Wall-clock budget (ms) for a single TxLINE SSE poll.
+                                  Bounds both `POST /tick` and the cron backstop via an
+                                  `AbortController`, so a silent-but-open SSE connection
+                                  (no live odds flowing outside match windows) cannot
+                                  wedge a request indefinitely. Set to 0 to disable
+                                  (local debugging only — the Workers cron runtime has
+                                  its own wall-clock limit).
+
 Secrets (set with `wrangler secret put`, never committed):
 
     TXLINE_TOKEN              TxLINE Guest JWT (Authorization: Bearer header). Time-limited;

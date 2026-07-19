@@ -34,9 +34,14 @@
 //!   and (if `EXECUTE_HEDGE`) dispatched with sub-round-trip latency. This is
 //!   the path that delivers the project's latency advantage.
 
+use std::time::Duration;
+
 use futures_util::StreamExt;
 use katgpt_core::{Decision, MarketPacket};
-use worker::{console_debug, console_log, Env, Result};
+use wasm_bindgen_futures::spawn_local;
+use worker::{
+    console_debug, console_log, console_warn, AbortController, AbortSignal, Delay, Env, Result,
+};
 
 use crate::brain::{evaluate_and_build_intent, request_to_packet};
 use crate::config::EdgeConfig;
@@ -299,12 +304,70 @@ async fn process_streaming_payload(
 /// stream-consumption captures the within-request benefits (bounded memory,
 /// early evaluation) without the DO complexity.
 ///
+/// # Wall-clock budget
+/// Bounded by [`EdgeConfig::txline_poll_timeout_ms`] via an
+/// [`AbortController`]. If the timer fires before the stream completes (the
+/// silent-SSE case: 200 OK but no body bytes arrive because no live odds are
+/// flowing), the loop flushes whatever partial event is buffered and returns
+/// the report rather than hanging. Set the timeout to `0` to disable the
+/// bound (local debugging only — the Workers cron runtime has its own
+/// wall-clock limit).
+///
+/// The abort signal is attached only to the TxLINE fetch (headers + body
+/// stream); the per-packet `EXECUTE_HEDGE` dispatch inside
+/// [`process_streaming_payload`] makes its own independent fetch to the
+/// relayer, so an in-flight dispatch is never cut off by this timeout.
+///
 /// # Errors
-/// Returns a [`worker::Error`] if the fetch fails, the response is non-2xx, a
-/// chunk read fails, or any per-packet Brain/Execution layer fails.
+/// Returns a [`worker::Error`] if the fetch fails for a reason *other* than
+/// the poll timeout aborting, the response is non-2xx, a chunk read fails for
+/// a reason *other* than the abort, or any per-packet Brain/Execution layer
+/// fails. A timeout-aborted fetch or chunk read is NOT an error — it yields
+/// the partial report.
 pub async fn run_tick_streaming(env: &Env, cfg: &EdgeConfig) -> Result<TickReport> {
     let ts_ms = crate::now_ms();
-    let mut resp = fetch_txline_response(cfg).await?;
+    let timeout_ms = cfg.txline_poll_timeout_ms;
+
+    // Arm an AbortController when a wall-clock budget is configured. The same
+    // signal aborts the fetch *and* any in-progress body streaming — so a
+    // silent-but-open SSE connection (no events flowing outside live match
+    // windows) cannot wedge the cron invocation indefinitely. The Workers
+    // runtime has its own wall-clock limit; this gives finer-grained control
+    // and a cleaner exit (graceful flush of partial events) than the runtime
+    // killing the isolate mid-tick.
+    let signal_owned: Option<AbortSignal> = if timeout_ms == 0 {
+        None
+    } else {
+        let controller = AbortController::default();
+        let signal = controller.signal();
+        let armed_ms = timeout_ms;
+        spawn_local(async move {
+            Delay::from(Duration::from_millis(u64::from(armed_ms))).await;
+            controller.abort();
+        });
+        Some(signal)
+    };
+
+    // Fetch the SSE response under the abort signal. If the fetch itself is
+    // aborted (silent-SSE before headers, or slow network), surface an empty
+    // report rather than an error — same treatment as [`poll_txline`].
+    let mut resp = match fetch_txline_response(cfg, signal_owned.as_ref()).await {
+        Ok(r) => r,
+        Err(_e) if signal_owned.as_ref().is_some_and(|s| s.aborted()) => {
+            console_warn!(
+                "edge::stream-tick TxLINE fetch aborted after {timeout_ms}ms \
+                 (silent SSE or slow network); returning empty report"
+            );
+            return Ok(TickReport {
+                polled: 0,
+                evaluated: 0,
+                executed: 0,
+                held: 0,
+                skipped: 0,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let mut stream = resp.stream()?;
 
     let mut parser = StreamingSseParser::new();
@@ -312,9 +375,25 @@ pub async fn run_tick_streaming(env: &Env, cfg: &EdgeConfig) -> Result<TickRepor
     let mut executed = 0usize;
     let mut held = 0usize;
     let mut skipped = 0usize;
+    // Set true when the chunk loop exits due to a timeout abort (so we log a
+    // warning at the end rather than treating the abort as a hard error).
+    let mut aborted_by_timeout = false;
 
     while let Some(chunk_result) = stream.next().await {
-        let chunk = chunk_result?;
+        let chunk = match chunk_result {
+            Ok(c) => c,
+            Err(e) => {
+                // The chunk read failed. If the abort signal fired, this is
+                // the silent-SSE case — break out and flush whatever partial
+                // event the parser has buffered. Otherwise propagate the
+                // error (real network fault).
+                if signal_owned.as_ref().is_some_and(|s| s.aborted()) {
+                    aborted_by_timeout = true;
+                    break;
+                }
+                return Err(e);
+            }
+        };
         for payload in parser.push_bytes(&chunk) {
             let (p, e, h, s) = process_streaming_payload(env, cfg, &payload, ts_ms).await?;
             packets += p;
@@ -325,13 +404,22 @@ pub async fn run_tick_streaming(env: &Env, cfg: &EdgeConfig) -> Result<TickRepor
     }
 
     // Flush any trailing event not terminated by a blank line — tolerant of
-    // real-world servers that omit the final `\n\n`.
+    // real-world servers that omit the final `\n\n`. Also covers the
+    // timeout-abort case: any partial event buffered before the abort is
+    // flushed and evaluated here rather than dropped silently.
     for payload in parser.flush() {
         let (p, e, h, s) = process_streaming_payload(env, cfg, &payload, ts_ms).await?;
         packets += p;
         executed += e;
         held += h;
         skipped += s;
+    }
+
+    if aborted_by_timeout {
+        console_warn!(
+            "edge::stream-tick TxLINE stream aborted after {timeout_ms}ms \
+             (silent SSE or slow network); flushed partial buffer and completed"
+        );
     }
 
     let report = TickReport {

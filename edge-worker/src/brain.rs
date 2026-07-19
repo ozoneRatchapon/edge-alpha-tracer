@@ -154,6 +154,9 @@ mod tests {
             // The auth URL is derived from the stream URL at config build time;
             // mirror that derivation here so the test cfg stays realistic.
             txline_auth_url: crate::config::derive_txline_auth_url("https://example.invalid/sse"),
+            // Tests don't exercise the network path; use the default timeout so
+            // the field's presence doesn't bias any brain-level assertion.
+            txline_poll_timeout_ms: crate::config::DEFAULT_TXLINE_POLL_TIMEOUT_MS,
             solana_intent_broker_url: None,
             solana_program_id: "prog-test".to_string(),
             persona,

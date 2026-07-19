@@ -32,6 +32,14 @@ pub struct EdgeConfig {
     /// layer can renew the Guest JWT without re-parsing the stream URL on
     /// every tick.
     pub txline_auth_url: String,
+    /// Layer 1 — wall-clock budget (ms) for a single TxLINE SSE poll. Bounds
+    /// both [`poll_txline`] and [`run_tick_streaming`] via an
+    /// [`AbortController`](worker::AbortController) so a silent-but-open
+    /// SSE connection (no events flowing outside live match windows) cannot
+    /// wedge a request indefinitely. Default 25_000 ms — comfortably under
+    /// the Workers cron wall-clock limit (30 s free / 5 min paid). Set to 0
+    /// to disable the timeout (not recommended outside local debugging).
+    pub txline_poll_timeout_ms: u32,
     /// Layer 3 — relayer / signer endpoint for `EXECUTE_HEDGE` intents
     /// (`None` ⇒ intents are recorded but not dispatched on-chain).
     pub solana_intent_broker_url: Option<Secret>,
@@ -88,6 +96,12 @@ impl EdgeConfig {
         let txline_api_token = optional_secret(env, "TXLINE_API_TOKEN")?;
         let solana_intent_broker_url = optional_secret(env, "SOLANA_INTENT_BROKER_URL")?;
 
+        let txline_poll_timeout_ms = parse_u32(
+            env,
+            "TXLINE_POLL_TIMEOUT_MS",
+            DEFAULT_TXLINE_POLL_TIMEOUT_MS,
+        )?;
+
         let persona = parse_persona(&optional_var(env, "PERSONA")?)?;
         let risk = RiskParams {
             tau_min: parse_f64(env, "TAU_MIN", default_risk().tau_min)?,
@@ -104,6 +118,7 @@ impl EdgeConfig {
             txline_token,
             txline_api_token,
             txline_auth_url,
+            txline_poll_timeout_ms,
             solana_intent_broker_url,
             solana_program_id,
             persona,
@@ -118,6 +133,10 @@ impl EdgeConfig {
 fn default_risk() -> RiskParams {
     RiskParams::default()
 }
+
+/// Default wall-clock budget (ms) for a single TxLINE SSE poll. See
+/// [`EdgeConfig::txline_poll_timeout_ms`].
+pub(crate) const DEFAULT_TXLINE_POLL_TIMEOUT_MS: u32 = 25_000;
 
 /// Derive the `/auth/guest/start` URL from a TxLINE data endpoint.
 ///
@@ -187,6 +206,32 @@ fn parse_f64(env: &Env, name: &str, default: f64) -> Result<f64> {
         .map_err(|e| Error::from(format!("binding `{name}` must be a number ({e}): {raw}")))
 }
 
+/// Parse a non-negative [`u32`] binding, applying the supplied default when the
+/// var is absent or empty. Negative values, non-numeric input, or values above
+/// [`u32::MAX`] surface as a [`worker::Error`] so a typo in `wrangler.jsonc`
+/// fails loudly at first request instead of silently degrading.
+fn parse_u32(env: &Env, name: &str, default: u32) -> Result<u32> {
+    let raw = optional_var(env, name)?;
+    parse_u32_str(&raw, name, default)
+}
+
+/// Pure inner parser for [`parse_u32`], extracted so the wire-format handling
+/// is unit-testable without the Workers runtime. Behaviour:
+/// - empty input ⇒ `default`
+/// - valid `u32` ⇒ the parsed value
+/// - anything else ⇒ a [`worker::Error`] naming the binding at fault
+fn parse_u32_str(raw: &str, name: &str, default: u32) -> Result<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(default);
+    }
+    trimmed.parse::<u32>().map_err(|e| {
+        Error::from(format!(
+            "binding `{name}` must be a non-negative integer ({e}): {raw}"
+        ))
+    })
+}
+
 fn parse_persona(raw: &str) -> Result<RiskPersona> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "" | "BALANCED" => Ok(RiskPersona::Balanced),
@@ -219,6 +264,31 @@ mod tests {
         );
         assert_eq!(parse_persona("Defensive").unwrap(), RiskPersona::Defensive);
         assert!(parse_persona("rouge").is_err());
+    }
+
+    #[test]
+    fn u32_parser_returns_default_for_empty_or_blank() {
+        assert_eq!(parse_u32_str("", "X", 25_000).unwrap(), 25_000);
+        assert_eq!(parse_u32_str("   ", "X", 25_000).unwrap(), 25_000);
+    }
+
+    #[test]
+    fn u32_parser_accepts_valid_non_negative_integer() {
+        assert_eq!(parse_u32_str("0", "X", 25_000).unwrap(), 0);
+        assert_eq!(parse_u32_str("30000", "X", 25_000).unwrap(), 30_000);
+        assert_eq!(parse_u32_str("  42 ", "X", 25_000).unwrap(), 42);
+    }
+
+    #[test]
+    fn u32_parser_rejects_negative_float_and_overflow() {
+        // Negative, float, and >u32::MAX all surface as errors carrying the
+        // binding name so a typo in wrangler.jsonc is obvious at first boot.
+        assert!(parse_u32_str("-1", "TIMEOUT_MS", 25_000).is_err());
+        assert!(parse_u32_str("1.5", "TIMEOUT_MS", 25_000).is_err());
+        assert!(parse_u32_str("5000000000", "TIMEOUT_MS", 25_000).is_err());
+        // Sanity: the error message includes the binding name.
+        let err = parse_u32_str("garbage", "TIMEOUT_MS", 25_000).unwrap_err();
+        assert!(format!("{err}").contains("TIMEOUT_MS"));
     }
 
     #[test]
