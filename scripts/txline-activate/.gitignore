@@ -1,0 +1,14 @@
+# TxLINE activation runtime outputs — regenerated per `node activate.mjs` run.
+# These contain LIVE credentials tied to the operator's wallet (devnet free tier):
+#   - jwt.txt         Guest JWT (bearer token, ~30d TTL)
+#   - api_token.txt   TxLINE API token (sent as X-Txline-Api-Token on /api/*)
+#   - tx_sig.txt      subscribe() tx signature (bound to the wallet + JWT)
+# Never commit these. They are operator-local, not source-controlled.
+
+jwt.txt
+api_token.txt
+tx_sig.txt
+
+# Node deps (also covered by root .gitignore, repeated here for clarity since
+# this is the only subdirectory that runs `npm install`).
+node_modules/
