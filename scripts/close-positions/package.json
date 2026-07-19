@@ -1,0 +1,16 @@
+{
+  "name": "close-positions",
+  "version": "0.0.0",
+  "private": true,
+  "description": "One-shot devnet rent-reclaim tool: closes stale HedgePosition PDAs via close_position, returning lamports to the recorded relayer.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "drain": "node drain.mjs"
+  },
+  "dependencies": {
+    "@solana/web3.js": "^1.95.4"
+  }
+}

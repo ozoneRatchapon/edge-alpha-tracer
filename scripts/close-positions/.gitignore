@@ -1,0 +1,12 @@
+# close-positions runtime outputs — regenerated per `node drain.mjs` run.
+#   - drain-*.json   per-run JSON receipt (tx signatures + reclaimed lamports)
+#
+# These are operator-local run artifacts (devnet signatures, balances), not
+# source-controlled. The signatures are also persisted in the on-chain history
+# and the relayer's audit trail, so re-running the script reproduces an
+# equivalent receipt.
+drain-*.json
+
+# Node deps (also covered by root .gitignore, repeated here for clarity since
+# this is the only subdirectory that runs `npm install`).
+node_modules/
