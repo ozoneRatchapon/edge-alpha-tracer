@@ -1,0 +1,57 @@
+# Build artifacts — NEVER include (huge, regenerable, and the host's target
+# may be for the wrong platform / contain stale debug artifacts).
+target/
+**/target/
+
+# The compiled Cloudflare Worker (wasm + JS shim). The relayer image does not
+# serve the worker; rebuild it separately with `worker-build`.
+edge-worker/build/
+
+# Cloudflare / wrangler local state.
+.wrangler/
+.mf/
+miniflare-*.tmp
+
+# Node (wrangler / worker-build / anchor tooling). Re-installed inside the
+# builder if needed; never carried in as host state.
+node_modules/
+**/node_modules/
+package-lock.json
+
+# Secrets — must never enter the build context. (.dev.vars, .dev.vars.example
+# which is a template but not needed to build the relayer, and any key files.)
+.dev.vars
+.dev.vars.*
+*.pem
+*.key
+.env
+.env.*
+secrets.json
+secrets.toml
+
+# Local operator notes (gitignored anyway — never needed in an image).
+.handovers/
+.issues/
+.logs/
+
+# Documentation — not needed at runtime.
+.docs/
+README.md
+*.md
+
+# The Anchor program is a self-contained workspace (excluded from the root
+# Cargo workspace per Cargo.toml). The relayer does not depend on it.
+hedge-program/
+
+# Version control + editor / OS cruft.
+.git/
+.gitignore
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Smoke-test runtime logs (scripts/smoke-tick.sh output).
+smoke_*.log

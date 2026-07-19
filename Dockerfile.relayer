@@ -1,0 +1,108 @@
+# Multi-stage Dockerfile for the Edge-Alpha Tracer relayer (`relayerd`).
+#
+# Builds the relayer binary from the Cargo workspace, then runs it in a slim
+# Debian image. Designed to host the relayer publicly so a deployed Cloudflare
+# Worker can reach it via SOLANA_INTENT_BROKER_URL (Fly.io / Railway / Render /
+# Cloud Run / any Docker host).
+#
+# Build context MUST be the workspace root (the relayer depends on
+# `katgpt-core` via a path dep, so the whole workspace is the dependency graph):
+#
+#   docker build -f Dockerfile.relayer -t edge-alpha-tracer-relayer:latest .
+#   docker run --rm -p 8788:8788 \
+#     -e RELAYER_RPC_URL=https://api.mainnet-beta.solana.com \
+#     -e RELAYER_KEYPAIR='<base58 64-byte keypair>' \
+#     edge-alpha-tracer-relayer:latest
+#
+# Runtime env (see relayer/src/config.rs for the full contract):
+#   RELAYER_RPC_URL       (required) Solana JSON-RPC endpoint
+#   RELAYER_KEYPAIR       (one-of)   base58 64-byte keypair, OR
+#   RELAYER_KEYPAIR_FILE  (one-of)   path to a Solana CLI id.json keypair file
+#   RELAYER_BIND          (optional) bind addr, default 0.0.0.0:8788 (container-ready)
+#   RUST_LOG              (optional) tracing filter, default relayer=info
+#
+# Health probes (already implemented by relayerd):
+#   GET /healthz  — liveness (always 200 if the process is up)
+#   GET /readyz   — readiness (200 only when signer loaded + RPC reachable)
+
+# ---- Stage 1: builder ----
+FROM rust:1-bookworm AS builder
+
+# Some Solana / crypto crates need a C compiler; pkg-config + ca-certificates
+# keep the TLS chain working for any vendored build scripts.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+# ---- Dependency-caching layer ----
+# Copy only the manifests + lockfile, then stub the source files so cargo can
+# resolve the workspace graph and build the dependency tree without needing
+# the real source. This layer is reused across source-only changes.
+COPY Cargo.toml Cargo.lock ./
+COPY katgpt-core/Cargo.toml katgpt-core/Cargo.toml
+COPY relayer/Cargo.toml     relayer/Cargo.toml
+COPY edge-worker/Cargo.toml edge-worker/Cargo.toml
+
+RUN mkdir -p \
+        katgpt-core/src \
+        relayer/src/bin \
+        edge-worker/src \
+ && touch \
+        katgpt-core/src/lib.rs \
+        relayer/src/lib.rs \
+        relayer/src/bin/relayerd.rs \
+        edge-worker/src/lib.rs
+
+# Pre-build the relayer's dependency graph (this is the expensive, cached layer).
+RUN cargo build --release -p relayer
+
+# ---- Source layer ----
+# Copy the real source for the two crates in the relayer's dependency graph
+# (relayer itself + its path-dep katgpt-core). edge-worker is never built by
+# this target (`-p relayer` only builds its transitive deps).
+COPY katgpt-core/src katgpt-core/src
+COPY relayer/src     relayer/src
+
+# Touching the stub-overwritten source files forces cargo to recompile the
+# workspace crates while reusing the cached dependency artifacts above.
+RUN touch \
+        katgpt-core/src/lib.rs \
+        relayer/src/lib.rs \
+        relayer/src/bin/relayerd.rs \
+ && cargo build --release -p relayer
+
+# ---- Stage 2: runtime ----
+FROM debian:bookworm-slim AS runtime
+
+# ca-certificates: HTTPS to the Solana RPC (reqwest/rustls chain).
+# curl: used by HEALTHCHECK below.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Drop privileges — the relayer signs transactions with a loaded keypair, so
+# running as a non-root uid limits blast radius if the container is compromised.
+RUN useradd --system --no-create-home --shell /usr/sbin/nologin relayer
+
+WORKDIR /home/relayer
+
+COPY --from=builder /build/target/release/relayerd /usr/local/bin/relayerd
+
+USER relayer
+
+# Default RELAYER_BIND=0.0.0.0:8788 (see config.rs:33) binds to all interfaces,
+# which is what container networking expects. Override with RELAYER_BIND to
+# restrict to loopback behind a reverse proxy.
+EXPOSE 8788
+
+# Liveness probe — /healthz returns 200 as soon as the HTTP intake is up.
+# Readiness (/readyz) is left to the orchestrator to probe separately, since
+# it also depends on the keypair + RPC being reachable.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -sf http://127.0.0.1:8788/healthz || exit 1
+
+ENTRYPOINT ["relayerd"]
