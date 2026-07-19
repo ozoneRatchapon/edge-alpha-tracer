@@ -30,6 +30,17 @@ solana-transaction = "3.0.2"
 solana-signer = "3.0.0"
 solana-keypair = "3.0.1"
 
+# For the `close_position` litesvm integration test (tests/close_position.rs).
+# Borsh mirrors the wire types; the solana-* crates supply `Instruction`,
+# `AccountMeta`, `Pubkey`, and `Hash` for hand-building Anchor instructions
+# without pulling in the full `solana-program` / `solana-sdk` aggregates.
+# Pinned to the `3` line so they resolve to the same minor versions the
+# already-declared `solana-message` / `solana-transaction` dev-deps use.
+borsh = "1"
+solana-hash = "3"
+solana-instruction = "3"
+solana-pubkey = "3"
+
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
