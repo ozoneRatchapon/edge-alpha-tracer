@@ -115,7 +115,7 @@ curl -s http://127.0.0.1:8787/ | jq .ok     # -> true
 ```sh
 curl -s -X POST http://127.0.0.1:8787/evaluate \
   -H 'Content-Type: application/json' \
-  -d '{"market_id":"demo-bra-arg","txodds_line":1.50,"onchain_line":2.50}' | jq .
+  -d '{"market_id":"fifa-wc-2026-final-esp-arg","txodds_line":1.50,"onchain_line":2.50}' | jq .
 ```
 
 Expected (fires on first tick — gate 0.659 > floor 0.62, spread_delta 1.0 > threshold ~0.15):
@@ -124,7 +124,7 @@ Expected (fires on first tick — gate 0.659 > floor 0.62, spread_delta 1.0 > th
   "ok": true,
   "result": {
     "evaluation": {
-      "market_id": "demo-bra-arg",
+      "market_id": "fifa-wc-2026-final-esp-arg",
       "spread_delta": 1.0,
       "threshold": 0.1495,
       "gate": 0.6589,
@@ -133,9 +133,9 @@ Expected (fires on first tick — gate 0.659 > floor 0.62, spread_delta 1.0 > th
       "size": 164.72
     },
     "dispatch": {
-      "market_id": "demo-bra-arg",
+      "market_id": "fifa-wc-2026-final-esp-arg",
       "action": "EXECUTE_HEDGE",
-      "audit_key": "audit:<ts_ms>:demo-bra-arg",
+      "audit_key": "audit:<ts_ms>:fifa-wc-2026-final-esp-arg",
       "dispatched": true
     }
   },
@@ -158,7 +158,7 @@ discipline (a confident demo of the *symbolic* layer's role):
 # Comment out PERSONA=AGGRESSIVE in .dev.vars, restart wrangler dev, then:
 curl -s -X POST http://127.0.0.1:8787/evaluate \
   -H 'Content-Type: application/json' \
-  -d '{"market_id":"demo-bra-arg","txodds_line":1.50,"onchain_line":2.50}' \
+  -d '{"market_id":"fifa-wc-2026-final-esp-arg","txodds_line":1.50,"onchain_line":2.50}' \
   | jq '{action: .result.evaluation.action, gate: .result.evaluation.gate, threshold: .result.evaluation.threshold}'
 # → {"action": "HOLD", "gate": 0.5395, "threshold": 0.2124}
 # The BALANCED neural gate caps at ~0.54 — below the 0.62 floor — so the brain
@@ -177,7 +177,7 @@ decision:
 {
   "ok": true,
   "result": {
-    "market_id": "demo-bra-arg",
+    "market_id": "fifa-wc-2026-final-esp-arg",
     "spread_delta": 0.40,
     "threshold": <...>,
     "gate": 0.66,
@@ -185,10 +185,10 @@ decision:
     "side": "LONG_ONCHAIN",
     "size": 250.0,
     "dispatch": {
-      "market_id": "demo-bra-arg",
+      "market_id": "fifa-wc-2026-final-esp-arg",
       "action": "EXECUTE_HEDGE",
       "broker_status": 200,
-      "audit_key": "audit:<ts_ms>:demo-bra-arg",
+      "audit_key": "audit:<ts_ms>:fifa-wc-2026-final-esp-arg",
       "dispatched": true
     }
   },
@@ -206,7 +206,7 @@ decision:
 
 Switch to the relayer terminal. You should see:
 ```
-INFO relayerd: received intent market_id=demo-bra-arg action=EXECUTE_HEDGE audit_hash=<blake3>
+INFO relayerd: received intent market_id=fifa-wc-2026-final-esp-arg action=EXECUTE_HEDGE audit_hash=<blake3>
 INFO relayerd: signature confirmed sig=<58-base58...> slot=<...>
 ```
 
@@ -228,13 +228,13 @@ Show:
 ### Step 6 — Live `/state` mutation (Terminal 3)
 
 ```sh
-curl -s http://127.0.0.1:8787/state | jq '.markets[] | select(.market_id=="demo-bra-arg")'
+curl -s http://127.0.0.1:8787/state | jq '.markets[] | select(.market_id=="fifa-wc-2026-final-esp-arg")'
 ```
 
 Expected — the in-isolate brain cache now reflects the hedge:
 ```json
 {
-  "market_id": "demo-bra-arg",
+  "market_id": "fifa-wc-2026-final-esp-arg",
   "tick_count": 4,
   "ema_delta": <...>,
   "last_threshold": <...>,

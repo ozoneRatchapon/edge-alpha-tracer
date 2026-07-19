@@ -3,6 +3,12 @@
 > A pure-Rust Cloudflare Worker that detects cross-market sports-odds mispricing
 > and hedges on Solana in under a second — no middleman, nothing mocked.
 
+**Demo fixture:** 🇪🇸 **Spain vs Argentina** 🇦🇷 — FIFA World Cup 2026™ **Final**,
+Match 104 (FIFA match id `400021543`), 19 Jul 2026, New Jersey. Anchored to a
+real fixture so the narrative is concrete; the demo packet uses a representative
+wide mispricing on that match (not a claim of live bookmaker odds — see the
+honest-odds note at the bottom).
+
 ---
 
 ## The loop (what you'll see)
@@ -69,8 +75,9 @@ It polls `/state` and `/audit` every 800 ms and renders:
   ema_delta.
 - **Live audit feed** — every decision (HOLD or HEDGE) streams in on the right,
   newest on top. New `EXECUTE_HEDGE` rows flash green; HOLD rows flash amber.
-- **"Fire packet" button** — POSTs `1.50 vs 2.50` to `/evaluate`. The audience
-  watches the bar cross the floor in real time.
+- **"Fire packet" button** — POSTs `1.50 vs 2.50` to `/evaluate` under the
+  market_id `fifa-wc-2026-final-esp-arg`. The audience watches the bar cross
+  the floor in real time.
 
 ### The visual moment (what to point at)
 
@@ -100,8 +107,9 @@ discipline, made visual — the audience *sees* the system refuse to fire.
 cross-market sports-odds mispricing and hedges on Solana. No middleman, no
 mock chain. Watch."*
 
-**[0:10]** *(Terminal 3)* Push one packet — `txodds_line 1.50` vs
-`onchain_line 2.50`.
+**[0:10]** *(Terminal 3)* Push one packet on the Spain-Argentina Final —
+sharp reference `txodds_line 1.50` vs a lagging on-chain venue
+`onchain_line 2.50` (market_id `fifa-wc-2026-final-esp-arg`).
 
 **[0:15]** JSON comes back: `gate 0.659`, above the `0.62` floor. `action:
 EXECUTE_HEDGE`, `dispatched: true`, `broker_status: 200`.
@@ -174,3 +182,21 @@ Set it once before hitting record:
 ```sh
 printf '\nPERSONA=AGGRESSIVE\n' >> .dev.vars
 ```
+
+---
+
+## Honest-odds note (read before recording)
+
+The two numbers in the demo packet — reference `1.50` vs on-chain `2.50` — are a
+**representative wide mispricing**, not live bookmaker odds for Spain vs
+Argentina. They are chosen because the 1.00 spread deterministically fires
+`EXECUTE_HEDGE` on tick 1 under `PERSONA=AGGRESSIVE`, which is what makes the
+demo reproduce reliably. The system's job is to detect *divergence between two
+markets* and act on it; the absolute level is illustrative.
+
+The live-ingestion path that would pull real TxOdds frames for this fixture is
+wired (`edge-worker/src/ingestion.rs`, gated by `TXLINE_STREAM_URL` + a valid
+Guest JWT), but the demo does not depend on it — a live feed would make the
+spread non-deterministic and the demo flaky on camera. The synthetic packet under
+a real fixture label is the honest middle ground: real match, real mechanism,
+deterministic on camera.

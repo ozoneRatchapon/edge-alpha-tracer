@@ -248,7 +248,7 @@
 <footer>
   <div class="field">
     <label>market_id</label>
-    <input id="in-mid" class="wide" type="text" value="demo-bra-arg" spellcheck="false">
+    <input id="in-mid" class="wide" type="text" value="fifa-wc-2026-final-esp-arg" spellcheck="false">
   </div>
   <div class="field">
     <label>ref odds (txodds)</label>
@@ -506,7 +506,7 @@ function setStatus(text, kind) {
 }
 
 function firePacket(tx, oc) {
-  var market_id = (els.inMid.value || "").trim() || "demo-bra-arg";
+  var market_id = (els.inMid.value || "").trim() || "fifa-wc-2026-final-esp-arg";
   var txodds_line = (tx == null) ? parseFloat(els.inTx.value) : tx;
   var onchain_line = (oc == null) ? parseFloat(els.inOc.value) : oc;
   if (!isNum(txodds_line) || !isNum(onchain_line)) {

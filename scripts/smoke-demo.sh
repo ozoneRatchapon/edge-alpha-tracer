@@ -42,8 +42,12 @@ CONFIRM_MAX="${CONFIRM_MAX:-30}"          # solana confirm timeout
 POLL_TIMEOUT_MS="${POLL_TIMEOUT_MS:-25000}"
 
 # Demo packet: wide spread so EXECUTE_HEDGE fires on tick 1 under AGGRESSIVE.
-# txodds 1.50 vs onchain 2.50 → spread_delta 1.0, side SHORT_ONCHAIN.
-MARKET_ID="${MARKET_ID:-demo-smoke-$$}"
+# Anchored to a real fixture — the FIFA World Cup 2026 Final, Spain vs
+# Argentina (FIFA match id 400021543). The odds are a representative wide
+# mispricing on that match (sharp ref 1.50 vs a lagging on-chain venue 2.50),
+# NOT a claim of live bookmaker odds. txodds 1.50 vs onchain 2.50 →
+# spread_delta 1.0, side SHORT_ONCHAIN.
+MARKET_ID="${MARKET_ID:-fifa-wc-2026-final-esp-arg}"
 TXODDS_LINE="${TXODDS_LINE:-1.50}"
 ONCHAIN_LINE="${ONCHAIN_LINE:-2.50}"
 
