@@ -9,11 +9,84 @@
   "docs": [
     "Edge-Alpha Tracer hedge program instruction surface.",
     "",
-    "Exposes a single instruction today; the module form keeps room to add a",
-    "future `settle_position` or `pause` without touching the dispatch shape",
-    "Anchor generates."
+    "Exposes `execute_hedge` (record) and `close_position` (reclaim rent); the",
+    "module form keeps room to add a future `settle_position` or `pause` without",
+    "touching the dispatch shape Anchor generates."
   ],
   "instructions": [
+    {
+      "name": "close_position",
+      "docs": [
+        "Close a settled or stale hedge position and return its rent lamports to",
+        "the relayer that originally recorded it.",
+        "",
+        "Authority is enforced by `has_one = relayer` on [`ClosePosition`]: only",
+        "the keeper whose pubkey is stored on the position (set by",
+        "[`execute_hedge`](hedge_program::execute_hedge)) can close it. This",
+        "matches the intent documented on the `relayer` field of",
+        "[`HedgePosition`] (\"so a future authority gate can assert",
+        "`relayer == ctx.accounts.relayer.key()`\"). The `close = relayer`",
+        "constraint zeros the account and transfers its full lamport balance back",
+        "to the relayer signer.",
+        "",
+        "No args are needed: the PDA is re-derived from the cached `hash` and",
+        "`bump` fields on the position (those fields exist precisely so this",
+        "instruction does not have to re-hash the over-the-seed-cap `intent_id`)."
+      ],
+      "discriminator": [
+        123,
+        134,
+        81,
+        0,
+        49,
+        68,
+        98,
+        98
+      ],
+      "accounts": [
+        {
+          "name": "relayer",
+          "docs": [
+            "The relayer that originally recorded this hedge. Must be the signer and",
+            "must match `hedge_position.relayer` (enforced by `has_one`). Receives",
+            "the reclaimed rent lamports."
+          ],
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "hedge_position"
+          ]
+        },
+        {
+          "name": "hedge_position",
+          "docs": [
+            "The hedge position to close. `mut` for the lamport transfer and",
+            "discriminator wipe; `close = relayer` returns the rent."
+          ],
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  104,
+                  101,
+                  100,
+                  103,
+                  101
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "hedge_position.hash",
+                "account": "HedgePosition"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
     {
       "name": "execute_hedge",
       "docs": [
@@ -119,6 +192,19 @@
         185,
         228,
         211
+      ]
+    },
+    {
+      "name": "PositionClosed",
+      "discriminator": [
+        157,
+        163,
+        227,
+        228,
+        13,
+        97,
+        138,
+        121
       ]
     }
   ],
@@ -400,6 +486,42 @@
               "re-running `find_program_address`."
             ],
             "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PositionClosed",
+      "docs": [
+        "Emitted on every successful `close_position`. Mirrors [`HedgeExecuted`] so",
+        "an indexer or explorer can pair the open and close of a hedge by",
+        "`intent_id` without reading the account back. Emitted *before* Anchor's",
+        "close machinery wipes the account, so the cloned string fields are still",
+        "valid borrows of the in-memory `HedgePosition`."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "intent_id",
+            "type": "string"
+          },
+          {
+            "name": "market_id",
+            "type": "string"
+          },
+          {
+            "name": "relayer",
+            "type": "pubkey"
+          },
+          {
+            "name": "ts_ms",
+            "docs": [
+              "Original wall-clock ms from when the hedge was *recorded* (not closed).",
+              "Kept so the close event is self-describing about which tick it refers",
+              "to, even after the on-chain account is gone."
+            ],
+            "type": "u64"
           }
         ]
       }

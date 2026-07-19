@@ -2,7 +2,9 @@
 
 This directory holds the committed Anchor IDL for the Edge-Alpha Tracer
 `hedge_program` — the deployed on-chain execution target the relayer submits
-`EXECUTE_HEDGE` intents against.
+`EXECUTE_HEDGE` intents against, and which exposes `close_position` for
+devnet rent reclamation. The IDL reflects both instructions and both events
+(`HedgeExecuted`, `PositionClosed`).
 
 ## Files
 
@@ -28,7 +30,16 @@ Verify the live instance with:
 
     solana program show FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh --url devnet
 
-## Wire contract with the relayer
+## Instruction surface
+
+The deployed program exposes two instructions; both are documented in this IDL:
+
+| Instruction     | Discriminator (hex)                    | Called by                          | Purpose                                         |
+|-----------------|----------------------------------------|------------------------------------|-------------------------------------------------|
+| `execute_hedge` | `364769e92a979a6e`                     | relayer (`/intent`)                | Record a hedge on-chain at a content-addressed PDA |
+| `close_position`| `7b86510031446262`                     | keeper / drain script              | Close a settled/stale PDA and refund its rent   |
+
+## Wire contract with the relayer (`execute_hedge`)
 
 The relayer (`relayer/src/instruction.rs`) and the program
 (`hedge-program/programs/hedge-program/src/state.rs`) agree byte-for-byte on:
@@ -45,6 +56,27 @@ The relayer (`relayer/src/instruction.rs`) and the program
 Because the wire format is raw Borsh with no version tag, **any** field change
 on either side is a breaking change that must be applied simultaneously to both
 the relayer and the program.
+
+## `close_position` — rent reclaim
+
+`close_position` is **not** part of the relayer wire contract. It is a keeper
+instruction used to drain stale `HedgePosition` PDAs and return their rent to
+the recorded relayer. The reference caller is
+`scripts/close-positions/drain.mjs`.
+
+1. **Instruction discriminator** — `sha256("global:close_position")[..8]` =
+   `7b86510031446262` (hex) = `[123, 134, 81, 0, 49, 68, 98, 98]` (decimal,
+   as it appears in this IDL).
+2. **Args layout** — none. The instruction data is the 8-byte discriminator
+   only.
+3. **Account layout** — two accounts: `relayer` (signer + writable; must match
+   `hedge_position.relayer`, enforced by `has_one`), and the `hedge_position`
+   PDA (writable; re-derived from the cached `hash` + `bump` fields via
+   `seeds = [HEDGE_SEED, hash]`). `close = relayer` refunds the full lamport
+   balance to the signer.
+4. **Authority rule** — only the relayer whose pubkey is stored on the position
+   can close it. A different signer is rejected at `has_one = relayer`
+   (regression-tested in `tests/close_position.rs`).
 
 ## Regenerating
 

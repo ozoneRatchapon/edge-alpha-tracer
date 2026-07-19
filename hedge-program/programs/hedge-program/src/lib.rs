@@ -44,9 +44,9 @@ declare_id!("FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh");
 
 /// Edge-Alpha Tracer hedge program instruction surface.
 ///
-/// Exposes a single instruction today; the module form keeps room to add a
-/// future `settle_position` or `pause` without touching the dispatch shape
-/// Anchor generates.
+/// Exposes `execute_hedge` (record) and `close_position` (reclaim rent); the
+/// module form keeps room to add a future `settle_position` or `pause` without
+/// touching the dispatch shape Anchor generates.
 #[program]
 pub mod hedge_program {
     use super::*;
@@ -59,6 +59,32 @@ pub mod hedge_program {
     /// replay-protection property of the PDA seeds.
     pub fn execute_hedge(ctx: Context<ExecuteHedge>, args: ExecuteHedgeArgs) -> Result<()> {
         handler(ctx, args)
+    }
+
+    /// Close a settled or stale hedge position and return its rent lamports to
+    /// the relayer that originally recorded it.
+    ///
+    /// Authority is enforced by `has_one = relayer` on [`ClosePosition`]: only
+    /// the keeper whose pubkey is stored on the position (set by
+    /// [`execute_hedge`](hedge_program::execute_hedge)) can close it. This
+    /// matches the intent documented on the `relayer` field of
+    /// [`HedgePosition`] ("so a future authority gate can assert
+    /// `relayer == ctx.accounts.relayer.key()`"). The `close = relayer`
+    /// constraint zeros the account and transfers its full lamport balance back
+    /// to the relayer signer.
+    ///
+    /// No args are needed: the PDA is re-derived from the cached `hash` and
+    /// `bump` fields on the position (those fields exist precisely so this
+    /// instruction does not have to re-hash the over-the-seed-cap `intent_id`).
+    pub fn close_position(ctx: Context<ClosePosition>) -> Result<()> {
+        let position = &ctx.accounts.hedge_position;
+        emit!(PositionClosed {
+            intent_id: position.intent_id.clone(),
+            market_id: position.market_id.clone(),
+            relayer: position.relayer,
+            ts_ms: position.ts_ms,
+        });
+        Ok(())
     }
 }
 
@@ -110,6 +136,59 @@ pub struct ExecuteHedge<'info> {
     pub system_program: Program<'info, System>,
 }
 
+/// Accounts for [`close_position`](hedge_program::close_position).
+///
+/// # Account layout
+///
+/// | # | account          | signer | writable | role                                   |
+/// |---|------------------|:------:|:--------:|----------------------------------------|
+/// | 0 | `relayer`        |   ✓    |    ✓     | authority (must match recorded) + rent sink |
+/// | 1 | `hedge_position` |        |    ✓     | PDA being closed (lamports → relayer)  |
+///
+/// # Authority
+///
+/// `has_one = relayer` rejects any signer whose pubkey does not match the
+/// `relayer` field stored on the position when it was created by
+/// [`execute_hedge`](hedge_program::execute_hedge). Combined with `Signer`,
+/// this means only the original keeper can reclaim the rent — a different
+/// client cannot grief-close another relayer's positions.
+///
+/// # PDA re-derivation
+///
+/// `seeds = [HEDGE_SEED, hedge_position.hash.as_ref()]` mirrors the `init`
+/// seed scheme on [`ExecuteHedge`], but sources the seed material from the
+/// cached `hash` field rather than from instruction args. `bump =
+/// hedge_position.bump` reuses the canonical bump that `execute_hedge`
+/// captured via `ctx.bumps.hedge_position` and persisted — so this instruction
+/// does not have to re-run `find_program_address` and does not need the
+/// over-the-seed-cap `intent_id` string.
+///
+/// # Rent reclaim
+///
+/// `close = relayer` is Anchor's canonical close: it sets the account
+/// discriminator to `CLOSED_ACCOUNT_DISCRIMINATOR`, transfers the full lamport
+/// balance to `relayer`, and reassigns the account owner to the system
+/// program. The account is thereafter garbage-collected by the runtime.
+#[derive(Accounts)]
+pub struct ClosePosition<'info> {
+    /// The relayer that originally recorded this hedge. Must be the signer and
+    /// must match `hedge_position.relayer` (enforced by `has_one`). Receives
+    /// the reclaimed rent lamports.
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+
+    /// The hedge position to close. `mut` for the lamport transfer and
+    /// discriminator wipe; `close = relayer` returns the rent.
+    #[account(
+        mut,
+        seeds = [HEDGE_SEED, hedge_position.hash.as_ref()],
+        bump = hedge_position.bump,
+        has_one = relayer,
+        close = relayer,
+    )]
+    pub hedge_position: Account<'info, HedgePosition>,
+}
+
 /// Emitted on every successful `execute_hedge`. Anchor writes this into the
 /// transaction's return data / event log, so a relayer or explorer can confirm
 /// the hedge landed without reading the account back.
@@ -121,6 +200,22 @@ pub struct HedgeExecuted {
     pub side: u8,
     pub nonce: u64,
     pub relayer: Pubkey,
+    pub ts_ms: u64,
+}
+
+/// Emitted on every successful `close_position`. Mirrors [`HedgeExecuted`] so
+/// an indexer or explorer can pair the open and close of a hedge by
+/// `intent_id` without reading the account back. Emitted *before* Anchor's
+/// close machinery wipes the account, so the cloned string fields are still
+/// valid borrows of the in-memory `HedgePosition`.
+#[event]
+pub struct PositionClosed {
+    pub intent_id: String,
+    pub market_id: String,
+    pub relayer: Pubkey,
+    /// Original wall-clock ms from when the hedge was *recorded* (not closed).
+    /// Kept so the close event is self-describing about which tick it refers
+    /// to, even after the on-chain account is gone.
     pub ts_ms: u64,
 }
 
