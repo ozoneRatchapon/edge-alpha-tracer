@@ -138,11 +138,15 @@ cargo build --target wasm32-unknown-unknown -p edge-worker
 **Test delta vs parent `89f9c9a`:** 181 → 189 passed (+8 new unit tests —
 3 in `config.rs::tests`, 5 in `lib.rs::tests`).
 
-### Manual operator check (still pending)
+### Manual operator check — ✅ validated empirically (2026-07-19)
 
 The `signal.aborted()` runtime branch is not directly unit-testable — it requires
-the live Workers runtime and a hanging SSE source. Reproduction steps are in
-`.issues/002_sse_ingestion_hang.md §7`. The contract to verify:
+the live Workers runtime and a hanging SSE source — so it was validated live via
+`scripts/smoke-tick.sh` against the full local stack (relayerd on 127.0.0.1:8788
+with devnet RPC + the operator's Solana CLI keypair; wrangler dev on
+127.0.0.1:8787 reading `.dev.vars`; live TxLINE SSE endpoint). **All three
+contracts below passed** (3/3, 0 failed); see `.issues/002 §11` for the full
+evidence table. The contracts exercised were:
 
 1. `curl -X POST http://localhost:8787/tick` (truly empty body) — previously 500,
    now accepted and triggers a real TxLINE poll.
@@ -183,14 +187,22 @@ unaffected by any of these changes.
 ## 8. Issue Reference
 
 - **`.issues/002_sse_ingestion_hang.md`** — root-cause analysis, Options A/B/C
-  comparison, reproduction steps (§7), and §10 Resolution marking this
-  implementation as the accepted fix.
+  comparison, reproduction steps (§7), §10 Resolution marking this
+  implementation as the accepted fix, and §11 Empirical Validation recording
+  the live smoke-test PASS.
 - **`.handovers/005_live_activation_and_e2e_validation.md`** — prior session
   that discovered the hang during live activation testing.
+- **`scripts/smoke-tick.sh`** — the bounded, reproducible smoke-test runner
+  that validated the fix against the live local stack.
 
 ## 9. Remaining Work
 
-- 🔴 **Operator smoke test** — run the manual checks in §5 against a local stack.
-- 🟡 **Merge `develop` → `main`** when ready for production deploy (currently
-  `develop` and `main` diverge at `0b5bcd5` vs `89f9c9a`; `main` was not touched).
+- ✅ **Operator smoke test** — DONE (2026-07-19). `scripts/smoke-tick.sh`
+  3/3 PASS; both `/tick` paths returned HTTP 200 in ~25s with the expected
+  `aborted after 25000ms ... returning empty batch` log line. See §5 above
+  and `.issues/002 §11`.
+- 🟡 **Merge `develop` → `main`** when ready for production deploy (`develop`
+  is now 6 commits ahead of `origin/main` at `89f9c9a`; `main` was not touched
+  and no push has been performed).
 - 👤 **Demo video** — use `POST /evaluate`, not `/tick`.
+- 👤 **Relayer hosting** for any public deploy (all-local is validated for the demo).
