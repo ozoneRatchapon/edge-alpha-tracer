@@ -25,6 +25,9 @@ worker/shim.mjs
 .mf/
 miniflare-*.tmp
 
+# Smoke-test runtime logs (scripts/smoke-tick.sh output — never commit)
+smoke_*.log
+
 # ---- Secrets / env (never commit) ----
 *.pem
 *.key
