@@ -188,7 +188,9 @@ decision:
       "market_id": "fifa-wc-2026-final-esp-arg",
       "action": "EXECUTE_HEDGE",
       "broker_status": 200,
-      "audit_key": "audit:<ts_ms>:fifa-wc-2026-final-esp-arg",
+      "audit_key": "<blake3 hex — the audit_hash used as KV key>",
+      "signature": "<the REAL on-chain tx signature, live from the relayer>",
+      "relayer_pubkey": "9Bz7p4RWdX7eaR4hFUeCc7aSZjDHsie8q1u8imwavkBN",
       "dispatched": true
     }
   },
@@ -197,10 +199,16 @@ decision:
 ```
 
 `broker_status: 200` + `dispatched: true` = the relayer accepted and signed it.
+`signature` is the **real on-chain tx signature**, plumbed live from the relayer's
+`SubmitOutcome` response body → worker `DispatchOutcome` → this JSON. Paste it into
+`https://solscan.io/tx/<signature>?cluster=devnet` to prove the hedge landed. The
+`/dashboard` route surfaces the same signature inline as a clickable Solscan link the
+moment a hedge fires.
 
 ### Voiceover cue
-> *"`dispatched: true`, `broker_status: 200` — the relayer took it. Let's watch
-> the signature land on-chain."*
+> *"`dispatched: true`, `broker_status: 200` — and there it is: `signature`,
+> the real on-chain tx. Click the Solscan link in the dashboard (or paste it
+> into the explorer) — the hedge is confirmed on devnet."*
 
 ### Step 4 — Relayer log (Terminal 1)
 

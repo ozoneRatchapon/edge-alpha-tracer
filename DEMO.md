@@ -112,12 +112,14 @@ sharp reference `txodds_line 1.50` vs a lagging on-chain venue
 `onchain_line 2.50` (market_id `fifa-wc-2026-final-esp-arg`).
 
 **[0:15]** JSON comes back: `gate 0.659`, above the `0.62` floor. `action:
-EXECUTE_HEDGE`, `dispatched: true`, `broker_status: 200`.
+EXECUTE_HEDGE`, `dispatched: true`, `broker_status: 200` — and the **real
+on-chain `signature`** is right there in the response, plumbed live from the
+relayer. No more "trust me, it fired" — the proof is in the payload.
 
-**[0:25]** *(Terminal 1)* Relayer logs `signature confirmed sig=… slot=…`.
-
-**[0:30]** *(Browser, Solscan devnet)* The `execute_hedge` instruction is
-decoded, hedge PDA written. Block time within the last few seconds.
+**[0:25]** *(Dashboard, in-browser)* The `HEDGE EXECUTED` banner appears with a
+clickable **Solscan link** to that exact signature. Click it → devnet explorer
+shows the `execute_hedge` instruction, hedge PDA written, block time within the
+last few seconds.
 
 **[0:40]** *(Terminal 3)* `curl /state` — brain cache shows `last_action:
 EXECUTE_HEDGE`.
