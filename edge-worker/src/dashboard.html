@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edge-Alpha Tracer — Live Dashboard</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c232c;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --green: #3fb950;
+    --green-dim: #238636;
+    --amber: #d29922;
+    --amber-dim: #9e6a03;
+    --red: #f85149;
+    --blue: #58a6ff;
+    --purple: #bc8cff;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 14px; line-height: 1.45;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+
+  header {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 16px;
+    padding: 10px 18px;
+    background: linear-gradient(180deg, #161b22 0%, #0d1117 100%);
+    border-bottom: 1px solid var(--border);
+  }
+  header .title { font-size: 16px; font-weight: 700; letter-spacing: -0.2px; }
+  header .title .accent { color: var(--blue); }
+  header .sub { color: var(--muted); font-size: 12px; margin-top: 1px; }
+  header .spacer { flex: 1; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--border);
+    font-size: 12px; color: var(--muted); font-family: var(--mono); white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.up { background: var(--green); animation: pulse 2s infinite; }
+  .dot.down { background: var(--red); }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(63,185,80,.5); }
+    70% { box-shadow: 0 0 0 7px rgba(63,185,80,0); }
+    100% { box-shadow: 0 0 0 0 rgba(63,185,80,0); }
+  }
+
+  main {
+    flex: 1 1 auto; display: grid; grid-template-columns: 1fr 380px; min-height: 0;
+  }
+  #markets { overflow-y: auto; padding: 18px; border-right: 1px solid var(--border); }
+  #audit { overflow-y: auto; padding: 18px; background: #0a0e14; }
+  .col-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 14px; }
+  .col-head h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); font-weight: 600; }
+  .col-head .count { font-family: var(--mono); color: var(--muted); font-size: 12px; }
+  .col-head .spacer { flex: 1; }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(390px, 1fr)); gap: 14px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; transition: border-color .25s, box-shadow .25s, transform .15s;
+  }
+  .card.hedge { border-color: var(--green); box-shadow: 0 0 0 1px rgba(63,185,80,.15), 0 8px 24px -12px rgba(63,185,80,.4); }
+  .card.hold  { border-color: rgba(210,153,34,.35); }
+  .card.pulse { transform: translateY(-1px); }
+
+  .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .card-head .mid { font-family: var(--mono); font-size: 14px; font-weight: 600; }
+  .card-head .tick {
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    padding: 2px 7px; border-radius: 5px; background: var(--panel-2); border: 1px solid var(--border);
+  }
+  .card-head .spacer { flex: 1; }
+  .badge {
+    font-family: var(--mono); font-size: 11px; font-weight: 600; letter-spacing: .3px;
+    padding: 3px 8px; border-radius: 5px; text-transform: uppercase;
+  }
+  .badge.hedge { background: rgba(63,185,80,.15); color: var(--green); border: 1px solid rgba(63,185,80,.4); }
+  .badge.hold  { background: rgba(210,153,34,.12); color: var(--amber); border: 1px solid rgba(210,153,34,.35); }
+  .badge.none  { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); }
+
+  /* ---- business framing: the mispricing ---- */
+  .biz-label { font-size: 10px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); margin-bottom: 8px; }
+  .misprice { display: flex; align-items: stretch; gap: 0; margin-bottom: 10px; }
+  .odds-box {
+    flex: 1; background: #010409; border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
+  }
+  .odds-box .src { font-size: 10px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); }
+  .odds-box .val { font-family: var(--mono); font-size: 22px; font-weight: 700; line-height: 1.1; margin-top: 2px; }
+  .odds-box .imp { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .odds-box.ref .src { color: var(--blue); }
+  .odds-box.chain .src { color: var(--purple); }
+  .vs {
+    display: flex; align-items: center; justify-content: center;
+    font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 0 10px;
+  }
+  .gap-row {
+    display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px;
+    padding: 7px 11px; background: rgba(63,185,80,.07); border: 1px solid rgba(63,185,80,.2); border-radius: 7px;
+  }
+  .gap-row.hold { background: rgba(210,153,34,.06); border-color: rgba(210,153,34,.2); }
+  .gap-row .gk { font-size: 10px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); }
+  .gap-row .gv { font-family: var(--mono); font-size: 16px; font-weight: 700; color: var(--green); }
+  .gap-row.hold .gv { color: var(--amber); }
+  .gap-row .gn { font-size: 11px; color: var(--muted); margin-left: 4px; }
+
+  /* ---- the action line ---- */
+  .action-line {
+    display: flex; align-items: center; gap: 8px; margin-bottom: 12px;
+    font-size: 14px;
+  }
+  .action-line .arrow { font-size: 16px; }
+  .action-line.hedge .verb { color: var(--green); font-weight: 600; }
+  .action-line.hold .verb { color: var(--amber); font-weight: 600; }
+  .action-line .notional { font-family: var(--mono); color: var(--text); }
+  .action-line .reason { font-size: 11px; color: var(--muted); }
+
+  /* ---- confidence (secondary) ---- */
+  .conf-block { margin: 4px 0 10px; }
+  .conf-label { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 5px; }
+  .conf-label .ck { font-size: 10px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); }
+  .conf-label .cv { font-family: var(--mono); font-size: 13px; }
+  .conf-label .cv.ok { color: var(--green); }
+  .conf-label .cv.no { color: var(--amber); }
+  .conf-track { position: relative; height: 14px; background: #010409; border: 1px solid var(--border); border-radius: 5px; }
+  .conf-fill { position: absolute; top: 0; left: 0; bottom: 0; border-radius: 4px 0 0 4px; transition: width .45s cubic-bezier(.2,.7,.2,1), background .3s; }
+  .conf-fill.hedge { background: linear-gradient(90deg, var(--green-dim), var(--green)); }
+  .conf-fill.hold  { background: linear-gradient(90deg, var(--amber-dim), var(--amber)); }
+  .conf-fill.idle  { background: #30363d; }
+  .conf-floor { position: absolute; top: -3px; bottom: -3px; width: 0; border-left: 2px dashed var(--red); }
+  .conf-foot { display: flex; justify-content: space-between; margin-top: 4px; font-family: var(--mono); font-size: 10px; color: var(--muted); }
+
+  /* ---- engine footer ---- */
+  .engine-foot {
+    margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--border);
+    display: flex; gap: 14px; flex-wrap: wrap; font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .engine-foot span b { color: var(--text); font-weight: 500; }
+
+  .no-biz { font-size: 12px; color: var(--muted); padding: 6px 0 10px; }
+
+  /* ---- empty ---- */
+  .empty { text-align: center; color: var(--muted); padding: 60px 20px; border: 1px dashed var(--border); border-radius: 10px; }
+  .empty .big { font-size: 15px; color: var(--text); margin-bottom: 6px; }
+  .empty .hint { font-size: 12px; }
+
+  /* ---- audit feed ---- */
+  .audit-list { display: flex; flex-direction: column; gap: 8px; }
+  .audit-row { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font-size: 12px; }
+  .audit-row.flash { animation: flashGreen 1.1s ease-out; }
+  @keyframes flashGreen {
+    0% { background: rgba(63,185,80,.22); border-color: var(--green); box-shadow: 0 0 0 2px rgba(63,185,80,.3); }
+    100% { background: var(--panel); border-color: var(--border); box-shadow: none; }
+  }
+  .audit-row.flash-hold { animation: flashHold 1.1s ease-out; }
+  @keyframes flashHold {
+    0% { background: rgba(210,153,34,.18); border-color: var(--amber); }
+    100% { background: var(--panel); border-color: var(--border); }
+  }
+  .audit-top { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .audit-top .mid { font-family: var(--mono); font-size: 11px; color: var(--text); }
+  .audit-top .spacer { flex: 1; }
+  .audit-top .t { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .audit-mid { display: flex; gap: 14px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .audit-mid b { color: var(--text); font-weight: 500; }
+  .audit-hash { margin-top: 5px; display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10px; color: var(--purple); }
+  .audit-hash a { color: var(--purple); text-decoration: none; }
+  .audit-hash a:hover { text-decoration: underline; }
+  .audit-hash .truncate { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ---- controls ---- */
+  footer {
+    flex: 0 0 auto; background: var(--panel); border-top: 1px solid var(--border);
+    padding: 12px 18px; display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap;
+  }
+  .field { display: flex; flex-direction: column; gap: 3px; }
+  .field label { font-size: 10px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); }
+  .field input {
+    background: #010409; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 9px; font-family: var(--mono); font-size: 13px; width: 110px; transition: border-color .15s;
+  }
+  .field input:focus { outline: none; border-color: var(--blue); }
+  .field input.wide { width: 170px; }
+  button {
+    cursor: pointer; font-family: var(--sans); font-size: 13px; font-weight: 600;
+    border-radius: 6px; padding: 8px 14px; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--text); transition: all .15s;
+  }
+  button:hover { border-color: var(--blue); }
+  button:disabled { opacity: .5; cursor: wait; }
+  button.primary { background: linear-gradient(180deg, var(--green-dim), #1a7f37); border-color: rgba(63,185,80,.5); color: #fff; }
+  button.primary:hover { border-color: var(--green); box-shadow: 0 0 0 3px rgba(63,185,80,.15); }
+  button.ghost { background: transparent; }
+  .fire-status { font-family: var(--mono); font-size: 12px; color: var(--muted); margin-left: auto; max-width: 460px; text-align: right; }
+  .fire-status.ok { color: var(--green); }
+  .fire-status.err { color: var(--red); }
+  .fire-status .act { font-weight: 700; }
+
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #30363d; border-radius: 5px; border: 2px solid var(--bg); }
+  ::-webkit-scrollbar-thumb:hover { background: #484f58; }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <div class="title">Edge-Alpha Tracer <span class="accent">/ mispricing hunter</span></div>
+    <div class="sub">cross-market odds arbitrage &middot; autonomous on-chain hedge &middot; solana devnet</div>
+  </div>
+  <div class="spacer"></div>
+  <span class="pill"><span id="health-dot" class="dot"></span><span id="health-text">connecting</span></span>
+  <span class="pill" id="clock">--:--:--</span>
+  <span class="pill">confidence floor <span style="color:var(--red)">0.62</span></span>
+</header>
+
+<main>
+  <section id="markets">
+    <div class="col-head">
+      <h2>Markets &mdash; the opportunity</h2>
+      <span class="count" id="market-count">0</span>
+      <div class="spacer"></div>
+    </div>
+    <div id="cards-wrap"></div>
+  </section>
+
+  <aside id="audit">
+    <div class="col-head">
+      <h2>On-chain audit trail</h2>
+      <span class="count" id="audit-count">0</span>
+      <div class="spacer"></div>
+    </div>
+    <div id="audit-list" class="audit-list"></div>
+  </aside>
+</main>
+
+<footer>
+  <div class="field">
+    <label>market_id</label>
+    <input id="in-mid" class="wide" type="text" value="demo-bra-arg" spellcheck="false">
+  </div>
+  <div class="field">
+    <label>ref odds (txodds)</label>
+    <input id="in-tx" type="number" step="0.01" value="1.50">
+  </div>
+  <div class="field">
+    <label>on-chain odds</label>
+    <input id="in-oc" type="number" step="0.01" value="2.50">
+  </div>
+  <button id="btn-fire" class="primary">Fire packet</button>
+  <button class="ghost" data-tx="1.50" data-oc="2.50">Wide (1.50/2.50)</button>
+  <button class="ghost" data-tx="1.90" data-oc="2.10">Narrow (1.90/2.10)</button>
+  <div id="fire-status" class="fire-status">ready</div>
+</footer>
+
+<script>
+"use strict";
+var FLOOR = 0.62;
+var POLL_MS = 800;
+var PROGRAM_ID = "FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh";
+var SOLSCAN_PROG = "https://solscan.io/account/" + PROGRAM_ID + "?cluster=devnet";
+
+function $(id) { return document.getElementById(id); }
+var els = {
+  healthDot: $("health-dot"), healthText: $("health-text"), clock: $("clock"),
+  cardsWrap: $("cards-wrap"), marketCount: $("market-count"),
+  auditList: $("audit-list"), auditCount: $("audit-count"),
+  inMid: $("in-mid"), inTx: $("in-tx"), inOc: $("in-oc"),
+  btnFire: $("btn-fire"), fireStatus: $("fire-status"),
+};
+
+// Per-market memory of what was fired (odds + verdict). /state does NOT carry
+// odds/side/size, so we remember them from each /evaluate response to render
+// the full business framing. Keyed by market_id.
+var fired = {};
+var seenIntents = {};
+var polling = false;
+
+// ---- business helpers ----
+function isNum(n) { return typeof n === "number" && isFinite(n); }
+function fmt4(n) { return isNum(n) ? n.toFixed(4) : "\u2014"; }
+function fmt2(n) { return isNum(n) ? n.toFixed(2) : "\u2014"; }
+function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+function impliedPct(odds) {
+  // decimal odds -> implied probability %. odds 1.50 => 66.7%, 2.50 => 40.0%.
+  if (!isNum(odds) || odds <= 0) return null;
+  return (1 / odds) * 100;
+}
+function fmtPct(odds) {
+  var p = impliedPct(odds);
+  return p == null ? "\u2014" : p.toFixed(0) + "%";
+}
+function verbFor(side, action) {
+  // side semantics from katgpt-core/src/heptalayer.rs:
+  //   txodds < onchain  => ShortOnchain ("sell the on-chain outcome")
+  //   txodds >= onchain => LongOnchain  ("buy the on-chain outcome")
+  if (action !== "EXECUTE_HEDGE") return null;
+  if (side === "SHORT_ONCHAIN") return "SELL";
+  if (side === "LONG_ONCHAIN") return "BUY";
+  return "TRADE";
+}
+function fmtTs(ms) { if (!ms) return "\u2014"; return new Date(ms).toLocaleTimeString("en-US", { hour12: false }); }
+function shortHash(h) { if (!h) return ""; return h.length > 18 ? h.slice(0, 10) + "\u2026" + h.slice(-6) : h; }
+function escapeHtml(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {
+    return { "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c];
+  });
+}
+function escapeAttr(s) { return escapeHtml(s); }
+
+function setHealth(up) {
+  els.healthDot.className = "dot " + (up ? "up" : "down");
+  els.healthText.textContent = up ? "worker online" : "worker offline";
+}
+function actionClass(action) {
+  if (action === "EXECUTE_HEDGE") return "hedge";
+  if (action === "HOLD") return "hold";
+  return "none";
+}
+function clearedFloor(gate, action) {
+  return action === "EXECUTE_HEDGE" && isNum(gate) && gate >= FLOOR;
+}
+
+function renderMarkets(markets) {
+  els.marketCount.textContent = markets.length + " market" + (markets.length === 1 ? "" : "s");
+  if (!markets.length) {
+    els.cardsWrap.innerHTML =
+      '<div class="empty">' +
+        '<div class="big">No markets yet</div>' +
+        '<div class="hint">Set two divergent odds below and click <b>Fire packet</b>. The brain scores the mispricing and, if confident, hedges on-chain.</div>' +
+      '</div>';
+    return;
+  }
+  var sorted = markets.slice().sort(function(a, b) { return a.market_id.localeCompare(b.market_id); });
+  els.cardsWrap.innerHTML = '<div class="cards">' + sorted.map(cardHtml).join("") + '</div>';
+}
+
+function cardHtml(m) {
+  var cls = actionClass(m.last_action);
+  var f = fired[m.market_id] || {};
+  var hasBiz = isNum(f.tx) && isNum(f.oc);
+  var cleared = clearedFloor(m.last_gate, m.last_action);
+
+  // ---- business hero: the mispricing (only if we have the fired odds) ----
+  var bizHtml;
+  if (hasBiz) {
+    var gap = Math.abs(f.tx - f.oc);
+    var verb = verbFor(f.side, m.last_action);
+    var gapCls = (cls === "hedge") ? "" : " hold";
+    var actionHtml;
+    if (cls === "hedge" && verb) {
+      actionHtml = '<div class="action-line hedge">' +
+        '<span class="arrow" style="color:var(--green)">&#9654;</span>' +
+        '<span class="verb">' + verb + ' on-chain outcome</span>' +
+        '<span class="notional">&middot; notional ' + fmt2(f.size) + '</span>' +
+        '<span class="reason">(capture the mispricing)</span>' +
+      '</div>';
+    } else {
+      actionHtml = '<div class="action-line hold">' +
+        '<span class="arrow" style="color:var(--amber)">&#9632;</span>' +
+        '<span class="verb">NO TRADE</span>' +
+        '<span class="reason">&mdash; confidence ' + fmt4(m.last_gate) + ' below floor ' + FLOOR + '</span>' +
+      '</div>';
+    }
+    bizHtml =
+      '<div class="biz-label">the mispricing</div>' +
+      '<div class="misprice">' +
+        '<div class="odds-box ref">' +
+          '<div class="src">reference (txodds)</div>' +
+          '<div class="val">' + fmt2(f.tx) + '</div>' +
+          '<div class="imp">' + fmtPct(f.tx) + ' implied</div>' +
+        '</div>' +
+        '<div class="vs">vs</div>' +
+        '<div class="odds-box chain">' +
+          '<div class="src">on-chain market</div>' +
+          '<div class="val">' + fmt2(f.oc) + '</div>' +
+          '<div class="imp">' + fmtPct(f.oc) + ' implied</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="gap-row' + gapCls + '">' +
+        '<span class="gk">gap</span>' +
+        '<span class="gv">' + gap.toFixed(2) + '</span>' +
+        '<span class="gn">the arbitrage opportunity (must clear threshold ' + fmt4(m.last_threshold) + ')</span>' +
+      '</div>' +
+      actionHtml;
+  } else {
+    bizHtml = '<div class="no-biz">Fire a packet for this market to see the odds comparison and the trade direction.</div>';
+  }
+
+  // ---- confidence (secondary visual) ----
+  var gatePct = isNum(m.last_gate) ? clamp(m.last_gate * 100, 0, 100) : 0;
+  var floorPct = FLOOR * 100;
+  var fillCls = cleared ? "hedge" : (cls === "hold" ? "hold" : "idle");
+  var cvCls = cleared ? "ok" : "no";
+  var cmpTxt = cleared ? "above floor &#10003;" : (cls === "hold" ? "below floor &#10007;" : "warming");
+  var confHtml =
+    '<div class="conf-block">' +
+      '<div class="conf-label">' +
+        '<span class="ck">confidence (neural gate)</span>' +
+        '<span class="cv ' + cvCls + '">' + fmt4(m.last_gate) + ' &middot; ' + cmpTxt + '</span>' +
+      '</div>' +
+      '<div class="conf-track">' +
+        '<div class="conf-fill ' + fillCls + '" style="width:' + gatePct + '%"></div>' +
+        '<div class="conf-floor" style="left:' + floorPct + '%"></div>' +
+      '</div>' +
+      '<div class="conf-foot"><span>0</span><span style="color:var(--red)">floor ' + FLOOR + '</span><span>1</span></div>' +
+    '</div>';
+
+  // ---- engine footer ----
+  var engineHtml =
+    '<div class="engine-foot">' +
+      '<span>threshold <b>' + fmt4(m.last_threshold) + '</b></span>' +
+      '<span>ema_delta <b>' + fmt4(m.ema_delta) + '</b></span>' +
+      '<span>tick <b>#' + (m.tick_count || 0) + '</b></span>' +
+    '</div>';
+
+  var cardCls = (cls === "hedge") ? "hedge" : (cls === "hold" ? "hold" : "");
+  return (
+    '<div class="card ' + cardCls + '" data-mid="' + escapeAttr(m.market_id) + '">' +
+      '<div class="card-head">' +
+        '<span class="mid">' + escapeHtml(m.market_id) + '</span>' +
+        '<span class="tick">tick #' + (m.tick_count || 0) + '</span>' +
+        '<span class="spacer"></span>' +
+        '<span class="badge ' + cls + '">' + escapeHtml(m.last_action || "NONE") + '</span>' +
+      '</div>' +
+      bizHtml + confHtml + engineHtml +
+    '</div>'
+  );
+}
+
+function renderAudit(entries) {
+  els.auditCount.textContent = entries.length + " entr" + (entries.length === 1 ? "y" : "ies");
+  if (!entries.length) {
+    els.auditList.innerHTML = '<div class="empty" style="padding:30px 16px"><div class="hint">No decisions yet &mdash; fire a packet.</div></div>';
+    return;
+  }
+  var sorted = entries.slice().sort(function(a, b) { return (b.ts_ms || 0) - (a.ts_ms || 0); });
+  els.auditList.innerHTML = sorted.map(rowHtml).join("");
+}
+
+function rowHtml(e) {
+  var cls = actionClass(e.action);
+  var isNew = e.intent_id && !seenIntents[e.intent_id];
+  if (e.intent_id) seenIntents[e.intent_id] = true;
+  var flash = isNew ? (" flash" + (cls === "hedge" ? "" : "-hold")) : "";
+  var hashBit = (cls === "hedge" && e.audit_hash) ?
+    ('<div class="audit-hash">' +
+      '<span>#</span>' +
+      '<span class="truncate" title="' + escapeAttr(e.intent_id || "") + '">' + escapeHtml(shortHash(e.intent_id)) + '</span>' +
+      '<span>&middot;</span>' +
+      '<a href="' + SOLSCAN_PROG + '" target="_blank" rel="noopener">program &#8599;</a>' +
+    '</div>') : "";
+  return (
+    '<div class="audit-row ' + cls + flash + '">' +
+      '<div class="audit-top">' +
+        '<span class="badge ' + cls + '">' + escapeHtml(e.action) + '</span>' +
+        '<span class="mid">' + escapeHtml(e.market_id) + '</span>' +
+        '<span class="spacer"></span>' +
+        '<span class="t">' + fmtTs(e.ts_ms) + '</span>' +
+      '</div>' +
+      '<div class="audit-mid">' +
+        '<span>gate <b>' + fmt4(e.gate) + '</b></span>' +
+        '<span>tau <b>' + fmt4(e.threshold) + '</b></span>' +
+        '<span>gap <b>' + fmt2(e.spread_delta) + '</b></span>' +
+      '</div>' +
+      hashBit +
+    '</div>'
+  );
+}
+
+function fetchJson(url) {
+  return fetch(url, { cache: "no-store" }).then(function(r) {
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.json();
+  });
+}
+
+function poll() {
+  if (polling) return;
+  polling = true;
+  Promise.all([fetchJson("/state"), fetchJson("/audit?limit=30")])
+    .then(function(results) {
+      setHealth(true);
+      var s = results[0], a = results[1];
+      if (s && s.ok && s.result) renderMarkets(s.result.markets || []);
+      if (a && a.ok && a.result) renderAudit(a.result.entries || []);
+    })
+    .catch(function() { setHealth(false); })
+    .then(function() { polling = false; });
+}
+
+function setStatus(text, kind) {
+  els.fireStatus.className = "fire-status" + (kind ? " " + kind : "");
+  els.fireStatus.innerHTML = text;
+}
+
+function firePacket(tx, oc) {
+  var market_id = (els.inMid.value || "").trim() || "demo-bra-arg";
+  var txodds_line = (tx == null) ? parseFloat(els.inTx.value) : tx;
+  var onchain_line = (oc == null) ? parseFloat(els.inOc.value) : oc;
+  if (!isNum(txodds_line) || !isNum(onchain_line)) {
+    setStatus("invalid numeric input", "err");
+    return;
+  }
+  els.btnFire.disabled = true;
+  setStatus('firing <span class="act">' + escapeHtml(market_id) + '</span> ' + txodds_line + " vs " + onchain_line + "...");
+  var httpStatus = 0;
+  fetch("/evaluate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ market_id: market_id, txodds_line: txodds_line, onchain_line: onchain_line }),
+  })
+    .then(function(r) { httpStatus = r.status; return r.json(); })
+    .then(function(body) {
+      if (!body || !body.ok) {
+        setStatus("error: " + escapeHtml((body && body.error) || "HTTP " + httpStatus), "err");
+        return;
+      }
+      var ev = body.result;
+      // remember the fired business context for this market
+      fired[market_id] = { tx: txodds_line, oc: onchain_line, side: ev.side, size: ev.size };
+      var cleared = clearedFloor(ev.gate, ev.action);
+      var verb = verbFor(ev.side, ev.action);
+      var tag;
+      if (ev.action === "EXECUTE_HEDGE" && verb) {
+        tag = '<span class="act" style="color:var(--green)">' + verb + ' on-chain &middot; notional ' + fmt2(ev.size) + '</span>';
+      } else {
+        tag = '<span class="act" style="color:var(--amber)">NO TRADE (gate ' + fmt4(ev.gate) + ' &lt; floor ' + FLOOR + ')</span>';
+      }
+      setStatus(tag + " &middot; gap " + Math.abs(txodds_line - onchain_line).toFixed(2) + " &middot; confidence " + fmt4(ev.gate), ev.action === "EXECUTE_HEDGE" ? "ok" : "");
+      setTimeout(poll, 60);
+      setTimeout(function() { pulseCard(market_id); }, 120);
+    })
+    .catch(function(e) { setStatus("request failed: " + escapeHtml(String(e)), "err"); })
+    .then(function() { els.btnFire.disabled = false; });
+}
+
+function pulseCard(mid) {
+  var card = document.querySelector('.card[data-mid="' + CSS.escape(mid) + '"]');
+  if (!card) return;
+  card.classList.add("pulse");
+  setTimeout(function() { card.classList.remove("pulse"); }, 350);
+}
+
+function tickClock() { els.clock.textContent = new Date().toLocaleTimeString("en-US", { hour12: false }); }
+
+els.btnFire.addEventListener("click", function() { firePacket(); });
+var ghosts = document.querySelectorAll("button.ghost");
+for (var i = 0; i < ghosts.length; i++) {
+  (function(b) {
+    b.addEventListener("click", function() {
+      els.inTx.value = b.dataset.tx; els.inOc.value = b.dataset.oc;
+      firePacket(parseFloat(b.dataset.tx), parseFloat(b.dataset.oc));
+    });
+  })(ghosts[i]);
+}
+var inputs = [els.inMid, els.inTx, els.inOc];
+for (var j = 0; j < inputs.length; j++) {
+  (function(el) { el.addEventListener("keydown", function(e) { if (e.key === "Enter") firePacket(); }); })(inputs[j]);
+}
+
+tickClock();
+poll();
+setInterval(tickClock, 1000);
+setInterval(poll, POLL_MS);
+</script>
+</body>
+</html>

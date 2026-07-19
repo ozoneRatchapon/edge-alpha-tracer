@@ -9,6 +9,7 @@
 //!
 //! | Method | Path         | Layer exercise                                        |
 //! |--------|--------------|-------------------------------------------------------|
+//! | GET    | `/dashboard` | Live visual dashboard (embedded HTML, same-origin).   |
 //! | GET    | `/health`    | Liveness probe (no pipeline work).                    |
 //! | GET    | `/`          | Build/version info.                                   |
 //! | GET    | `/state`     | Read-only snapshot of every cached market.            |
@@ -160,6 +161,17 @@ async fn route(req: &mut Request, env: &Env, ts: u64) -> Result<Response> {
     let method = req.method();
 
     match path.as_str() {
+        // Live visual dashboard — embedded via `include_str!` so it is served
+        // at the SAME origin as `/state` + `/audit` + `/evaluate`. Same-origin
+        // means the browser fetches need NO CORS headers, so the security
+        // posture (no `Access-Control-Allow-Origin: *` on a route that can
+        // fire real on-chain hedges) is unchanged. Read-only: polls the JSON
+        // endpoints; POSTs to `/evaluate` only when the operator clicks
+        // "Fire packet". See `src/dashboard.html` for the asset.
+        "/dashboard" if method == Method::Get => {
+            Response::from_html(include_str!("dashboard.html"))
+        }
+
         "/health" if method == Method::Get => Response::ok("ok"),
 
         "/" if method == Method::Get => envelope_ok(info_payload(), ts),

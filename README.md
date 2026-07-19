@@ -270,6 +270,7 @@ Local development (`wrangler dev`):
 All responses use a uniform `Envelope<T>` shape: `{ ok, result, error, ts_ms }`.
 
     GET    /health       liveness probe ("ok")
+    GET    /dashboard    live visual dashboard (embedded HTML, same-origin; see DEMO.md)
     GET    /             build/version info
     GET    /state        read-only view of the in-isolate memory cache
     GET    /state/:id    single-market detail (cached verdict + brain state)
