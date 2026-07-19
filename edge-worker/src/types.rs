@@ -231,12 +231,105 @@ pub struct DispatchOutcome {
     /// KV key the audit snapshot was written under.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_key: Option<String>,
+    /// On-chain signature the relayer returned for the broadcast transaction.
+    /// `None` for holding ticks, un-configured broker URLs, or when the relayer
+    /// response body could not be parsed. Present iff a hedge was actually
+    /// signed and broadcast with a returned signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Relayer signer pubkey (who co-signed the on-chain hedge). Echoed from
+    /// the relayer's `SubmitOutcome` so an operator can audit the signer
+    /// identity alongside the signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relayer_pubkey: Option<String>,
     pub dispatched: bool,
+}
+
+/// Parsed relayer response body for a dispatched hedge.
+///
+/// Mirrors the relayer's `SubmitOutcome` JSON shape (`intent_id`, `audit_hash`,
+/// `market_id`, `relayer_pubkey`, `signature`). All fields except `status` are
+/// optional so a partially-conformant or future-relayer body still parses
+/// without dropping the dispatch: the worker treats the signature as the only
+/// must-propagate field for the dashboard's "confirmed on-chain" beat, and a
+/// missing signature degrades gracefully (the dashboard simply omits the
+/// Solscan link rather than failing the tick).
+///
+/// `status` is filled from `Response::status_code()` before the body is parsed,
+/// so it is always present even if the body is empty or malformed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BrokerOutcome {
+    /// HTTP status code the relayer returned (always 2xx — non-2xx surfaces as
+    /// a `worker::Error` in `send_to_broker` before this struct is built).
+    ///
+    /// `#[serde(default)]` is required because the relayer's `SubmitOutcome`
+    /// body has no `status` field (status comes from the HTTP layer, not the
+    /// JSON). Without it, deserialization of the body would fail outright and
+    /// `signature` would never propagate. `send_to_broker` overwrites this with
+    /// the real `Response::status_code()` immediately after deserializing.
+    #[serde(default)]
+    pub status: u16,
+    /// On-chain signature of the broadcast transaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// Edge node's content-addressed intent id, echoed back for correlation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub intent_id: Option<String>,
+    /// Relayer's signer pubkey (who signed the on-chain hedge).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub relayer_pubkey: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_outcome_deserializes_relayer_body_without_status_field() {
+        // Regression: the relayer's SubmitOutcome JSON body carries
+        // {intent_id, audit_hash, market_id, relayer_pubkey, signature} but NO
+        // `status` (status comes from the HTTP layer). BrokerOutcome::status is
+        // therefore `#[serde(default)]`; without it, deserialization failed
+        // outright and `signature` never propagated to the dashboard.
+        let body = concat!(
+            r#"{"intent_id":"eit_abc","#,
+            r#""audit_hash":"abc","#,
+            r#""market_id":"fifa-wc-2026-final-esp-arg","#,
+            r#""relayer_pubkey":"9Bz7p4RWdX7eaR4hFUeCc7aSZjDHsie8q1u8imwavkBN","#,
+            r#""signature":"3qR1YzAeyvYUdyiudx9Z7V4nCFQJ8AZbWixWBxTsEbjsA7kT7uy96SEWwBHZknHXt8epmot38TQ2B5yZLavQKueq"}"#
+        );
+        let parsed: BrokerOutcome = serde_json::from_str(body).expect("body must deserialize");
+        assert_eq!(
+            parsed.status, 0,
+            "status defaults; send_to_broker overwrites it"
+        );
+        assert_eq!(
+            parsed.signature.as_deref(),
+            Some("3qR1YzAeyvYUdyiudx9Z7V4nCFQJ8AZbWixWBxTsEbjsA7kT7uy96SEWwBHZknHXt8epmot38TQ2B5yZLavQKueq")
+        );
+        assert_eq!(parsed.intent_id.as_deref(), Some("eit_abc"));
+        assert_eq!(
+            parsed.relayer_pubkey.as_deref(),
+            Some("9Bz7p4RWdX7eaR4hFUeCc7aSZjDHsie8q1u8imwavkBN")
+        );
+    }
+
+    #[test]
+    fn broker_outcome_defaults_when_body_is_empty_or_partial() {
+        // A future relayer that returns an empty / partial body must still
+        // yield a usable outcome (signature: None) rather than failing the
+        // dispatch — the hedge was sent; we just couldn't read the signature.
+        let empty: BrokerOutcome = serde_json::from_str("").unwrap_or_default();
+        assert_eq!(empty.status, 0);
+        assert!(empty.signature.is_none());
+        let partial: BrokerOutcome =
+            serde_json::from_str(r#"{"intent_id":"eit_x"}"#).unwrap_or_default();
+        assert_eq!(partial.intent_id.as_deref(), Some("eit_x"));
+        assert!(partial.signature.is_none());
+    }
 
     #[test]
     fn envelope_ok_carries_result_and_timestamp() {

@@ -30,7 +30,7 @@ use worker::{Env, Fetch, Headers, Method, Request, RequestInit, Result};
 
 use crate::config::EdgeConfig;
 use crate::state::with_cache;
-pub use crate::types::DispatchOutcome;
+pub use crate::types::{BrokerOutcome, DispatchOutcome};
 
 // The canonical byte encoding now lives in `katgpt-core` so the off-chain
 // relayer can reproduce the exact digest at verify time. Re-exported here to
@@ -111,17 +111,34 @@ pub async fn record_audit(env: &Env, snapshot: AuditSnapshot) -> Result<Option<S
 }
 
 /// POST a finalized intent to the Solana intent broker when the action is an
-/// `EXECUTE_HEDGE`. Returns the broker's HTTP status on success.
+/// `EXECUTE_HEDGE`. Returns the broker's HTTP status plus the on-chain
+/// signature (parsed from the relayer's `SubmitOutcome` response body) on
+/// success.
 ///
 /// Holding ticks and un-configured broker URLs return `Ok(None)` — nothing is
 /// dispatched, but the audit trail (written by [`record_audit`]) still stands.
 ///
+/// # Signature propagation
+/// The relayer responds with a JSON body shaped like
+/// `{ intent_id, audit_hash, market_id, relayer_pubkey, signature }`. We parse
+/// it so the returned [`BrokerOutcome`] carries the real on-chain signature,
+/// which [`execute_intent`] then threads into [`DispatchOutcome::signature`].
+/// This is what lets the dashboard surface a genuine Solscan link + a
+/// "confirmed on-chain" beat rather than a fire-and-forget claim. Body parse
+/// failure is non-fatal: we still report the 2xx `status` (the hedge *was*
+/// dispatched) and leave `signature` as `None` so the tick doesn't fail just
+/// because a future relayer changed its response shape.
+///
 /// # Errors
 /// Surfaces a [`worker::Error`] if a hedge was *supposed* to be dispatched (the
 /// broker URL is set and the action is `EXECUTE_HEDGE`) but the outbound fetch
-/// failed or the broker returned a non-2xx status. This lets the pipeline mark
-/// the tick as failed rather than silently dropping a hedge.
-pub async fn send_to_broker(intent: &HedgeIntent, cfg: &EdgeConfig) -> Result<Option<u16>> {
+/// failed, the response body could not be read, or the broker returned a
+/// non-2xx status. This lets the pipeline mark the tick as failed rather than
+/// silently dropping a hedge.
+pub async fn send_to_broker(
+    intent: &HedgeIntent,
+    cfg: &EdgeConfig,
+) -> Result<Option<BrokerOutcome>> {
     if intent.action != Action::ExecuteHedge {
         return Ok(None);
     }
@@ -162,7 +179,7 @@ pub async fn send_to_broker(intent: &HedgeIntent, cfg: &EdgeConfig) -> Result<Op
 
     let req = Request::new_with_init(broker_secret.as_str(), &init)?;
 
-    let resp = Fetch::Request(req).send().await?;
+    let mut resp = Fetch::Request(req).send().await?;
     let status = resp.status_code();
     if !(200..300).contains(&status) {
         return Err(worker::Error::from(format!(
@@ -170,7 +187,18 @@ pub async fn send_to_broker(intent: &HedgeIntent, cfg: &EdgeConfig) -> Result<Op
             intent.market_id
         )));
     }
-    Ok(Some(status))
+
+    // Capture the relayer's `SubmitOutcome` body so the on-chain signature can
+    // be surfaced to the dashboard. `status` is recorded before the body is
+    // consumed (status_code is `&self`; text() takes `self`), so a body parse
+    // failure degrades gracefully — the hedge was dispatched, we just couldn't
+    // read the signature back. serde_json::Deserialize on BrokerOutcome has
+    // every field `#[serde(default)]`, so a missing/empty body still yields a
+    // usable outcome with `signature: None`.
+    let body_text = resp.text().await?;
+    let mut parsed: BrokerOutcome = serde_json::from_str(&body_text).unwrap_or_default();
+    parsed.status = status;
+    Ok(Some(parsed))
 }
 
 /// Orchestrate the full Execution Intent Layer for one finalized intent.
@@ -194,14 +222,16 @@ pub async fn execute_intent(
     let snapshot = AuditSnapshot::from_intent(&intent);
     let audit_key = record_audit(env, snapshot).await?;
 
-    let broker_status = send_to_broker(&intent, cfg).await?;
+    let broker = send_to_broker(&intent, cfg).await?;
 
     Ok(DispatchOutcome {
         market_id: intent.market_id.clone(),
         action: intent.action.as_str().to_string(),
-        broker_status,
+        broker_status: broker.as_ref().map(|b| b.status),
         audit_key,
-        dispatched: broker_status.is_some(),
+        signature: broker.as_ref().and_then(|b| b.signature.clone()),
+        relayer_pubkey: broker.as_ref().and_then(|b| b.relayer_pubkey.clone()),
+        dispatched: broker.is_some(),
     })
 }
 
