@@ -47,6 +47,7 @@ mod execution;
 mod ingestion;
 mod pipeline;
 mod state;
+mod subtle;
 mod types;
 
 use serde::{Deserialize, Serialize};
@@ -80,6 +81,9 @@ const KNOWN_PATHS: &[&str] = &[
     "/evaluate",
     "/tick",
     "/reset",
+    // Phase 0 spike (issue 003): validate V8 SubtleCrypto Ed25519 against
+    // RFC 8032 / Solana signatures. Removed after the spike resolves.
+    "/spike/ed25519",
 ];
 
 // ---------------------------------------------------------------------------
@@ -234,6 +238,93 @@ async fn route(req: &mut Request, env: &Env, ts: u64) -> Result<Response> {
             // durable EDGE_AUDIT KV trail is untouched.
             reset_cache();
             envelope_ok(serde_json::json!({ "reset": true }), ts)
+        }
+
+        "/spike/ed25519" if method == Method::Post => {
+            // Phase 0 spike (issue 003): validate that V8 SubtleCrypto in the
+            // workerd runtime produces RFC 8032 / Solana-compatible Ed25519
+            // signatures. If this passes, the relayer's signing surface can
+            // move into the worker (true 100% CF Workers free-tier story).
+            //
+            // Body (all optional; defaults run RFC 8032 Test 1):
+            //   { "seed_hex": "<32-byte-seed-as-hex>", "msg_hex": "<msg-bytes-as-hex>" }
+            // Empty body → runs RFC 8032 Test 1 (empty message) by default.
+            //
+            // Returns: { alg, via, seed_hex, msg_hex, pubkey_hex, signature_hex }
+            // Compare `signature_hex` against a known Solana-sdk signature of
+            // the same inputs to confirm byte-identical output.
+            use serde_json::json;
+
+            let body_text = req.text().await.unwrap_or_default();
+            let req_json: serde_json::Value = if body_text.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&body_text).unwrap_or_else(|_| json!({}))
+            };
+
+            // Default to RFC 8032 Test 1 when caller omits fields. The constants
+            // live in `subtle` so the test vectors are reusable from anywhere
+            // that wants to validate the bridge (e.g. a future wasm-bindgen-test).
+            let seed_hex = req_json
+                .get("seed_hex")
+                .and_then(|v| v.as_str())
+                .unwrap_or(subtle::RFC8032_TEST_1.seed_hex);
+            let msg_hex = req_json
+                .get("msg_hex")
+                .and_then(|v| v.as_str())
+                .unwrap_or(subtle::RFC8032_TEST_1.msg_hex);
+
+            let seed = match subtle::decode_hex(seed_hex) {
+                Ok(b) => b,
+                Err(e) => return envelope_err(format!("seed_hex invalid: {e}"), 400, ts),
+            };
+            let msg = match subtle::decode_hex(msg_hex) {
+                Ok(b) => b,
+                Err(e) => return envelope_err(format!("msg_hex invalid: {e}"), 400, ts),
+            };
+
+            // Derive pubkey first — if `"raw"` Ed25519 importKey is unsupported
+            // in workerd's V8, this is where it fails with a NotSupportedError.
+            let pubkey = match subtle::derive_public_key(&seed).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return envelope_err(
+                        format!("derive_public_key failed (spike failure signal): {e}"),
+                        500,
+                        ts,
+                    )
+                }
+            };
+            let signature = match subtle::sign_ed25519(&seed, &msg).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return envelope_err(
+                        format!("sign_ed25519 failed (spike failure signal): {e}"),
+                        500,
+                        ts,
+                    )
+                }
+            };
+
+            let payload = json!({
+                "alg": "Ed25519",
+                "via": "V8 SubtleCrypto (workerd)",
+                "seed_hex": seed_hex,
+                "msg_hex": msg_hex,
+                "pubkey_hex": subtle::encode_hex(&pubkey),
+                "signature_hex": subtle::encode_hex(&signature),
+                // Convenience: the RFC 8032 published signature for Test 1, so
+                // a caller running the default can eyeball a match without
+                // consulting the RFC. Only populated for the default case.
+                "expected_sig_hex": if seed_hex == subtle::RFC8032_TEST_1.seed_hex
+                    && msg_hex == subtle::RFC8032_TEST_1.msg_hex
+                {
+                    Some(subtle::RFC8032_TEST_1.expected_sig_hex)
+                } else {
+                    None
+                },
+            });
+            envelope_ok(payload, ts)
         }
 
         _ => {
