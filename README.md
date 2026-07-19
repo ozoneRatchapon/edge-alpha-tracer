@@ -6,6 +6,9 @@ Cloudflare Worker (Wasm)** to flag `EXECUTE_HEDGE` intents when a TxOdds
 reference line and an on-chain price diverge beyond a learned threshold, and it
 content-addresses every verdict into an auditable trail.
 
+> **Demoing this project?** See [`DEMO.md`](DEMO.md) — the judge-facing
+> one-pager with the 60-second voiceover and the one-command reproduce script.
+
 This README is written to be honest about what the system is, what it is not,
 and where the hard scope boundaries sit.
 
