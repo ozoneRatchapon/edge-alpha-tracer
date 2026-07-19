@@ -241,6 +241,25 @@ KV binding:
 
     EDGE_AUDIT   durable audit trail namespace
 
+Local development (`wrangler dev`):
+
+    For local dev, secrets are read from `.dev.vars` (dotenv format, gitignored)
+    rather than `wrangler secret put`. A copy-ready template is committed as
+    `.dev.vars.example`:
+
+        cp .dev.vars.example .dev.vars      # then paste real values
+
+    The TxLINE credentials (`TXLINE_TOKEN`, `TXLINE_API_TOKEN`) are obtained by
+    running `scripts/txline-activate/activate.mjs` (Phase A flow — Guest JWT →
+    Token-2022 ATA → on-chain subscribe → API token activation). That script
+    writes `jwt.txt` / `api_token.txt` next to itself; copy their contents into
+    the matching keys in `.dev.vars`.
+
+    `SOLANA_INTENT_BROKER_URL` defaults to the local relayerd dev server
+    (`http://127.0.0.1:8788`); build and run it with:
+
+        cargo build -p relayer && ~/.cargo/target/debug/relayerd
+
 ---
 
 ## HTTP API

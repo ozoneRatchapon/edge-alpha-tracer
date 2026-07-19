@@ -21,6 +21,7 @@ worker/shim.mjs
 .wrangler/
 .dev.vars
 .dev.vars.*
+!.dev.vars.example
 .mf/
 miniflare-*.tmp
 
