@@ -100,10 +100,25 @@ pub struct MarketStateView {
     pub last_action: String,
 }
 
+/// Result of `GET /state`.
+///
+/// `gate_floor` and `program_id` are **config-derived**, not cache-derived.
+/// The cache layer ([`crate::state::state_view`]) leaves them at their
+/// defaults (`0.0` / empty); the route layer
+/// ([`crate::lib`] `/state` arm) overwrites them from the active
+/// [`crate::config::EdgeConfig`] before serializing. This keeps the cache
+/// layer config-free (matching the established separation of concerns) while
+/// still surfacing the live values the dashboard needs to avoid hardcoding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateResponse {
     pub markets: Vec<MarketStateView>,
     pub audit_buffered: usize,
+    /// Active `gate_floor` from the loaded persona / `GATE_FLOOR` env.
+    /// Overwritten by the route layer; `0.0` until then.
+    pub gate_floor: f64,
+    /// Active `solana_program_id` from `SOLANA_PROGRAM_ID` env.
+    /// Overwritten by the route layer; empty string until then.
+    pub program_id: String,
 }
 
 /// Single-market detail surfaced by `GET /state/:market_id`.

@@ -897,6 +897,72 @@
             ::-webkit-scrollbar-thumb:hover {
                 background: #484f58;
             }
+
+            /* ---- responsive: stack columns under 900px ---- */
+            /* The dashboard is designed for a wide demo screen (markets | audit
+               side-by-side, header pills on one row). On narrower viewports
+               (small laptops, half-screen windows, tablets) the side-by-side
+               layout clips because body is overflow:hidden. Instead of clipping,
+               we stack: markets above audit, footer controls as a column, body
+               scrolls. Cards also collapse to a single column so they don't
+               squeeze below their minmax(390px,1fr) floor. */
+            @media (max-width: 900px) {
+                body {
+                    overflow: auto;
+                }
+                header {
+                    flex-wrap: wrap;
+                    gap: 8px 12px;
+                    padding: 8px 12px;
+                }
+                header .title {
+                    font-size: 14px;
+                }
+                .matchday {
+                    padding: 10px 14px;
+                    gap: 10px;
+                }
+                .hero-team .flag {
+                    font-size: 24px;
+                }
+                .hero-team .name {
+                    font-size: 13px;
+                }
+                main {
+                    grid-template-columns: 1fr;
+                    min-height: 0;
+                }
+                #markets {
+                    border-right: none;
+                    border-bottom: 1px solid var(--border);
+                    padding: 12px 14px;
+                }
+                #audit {
+                    padding: 12px 14px;
+                }
+                .cards {
+                    grid-template-columns: 1fr;
+                }
+                footer {
+                    flex-direction: column;
+                    align-items: stretch;
+                    gap: 8px;
+                }
+                .field input,
+                .field input.wide {
+                    width: 100%;
+                }
+                button,
+                .sound-toggle {
+                    width: 100%;
+                    justify-content: center;
+                }
+                .fire-status {
+                    margin-left: 0;
+                    text-align: left;
+                    max-width: none;
+                }
+            }
         </style>
     </head>
     <body>
@@ -919,7 +985,9 @@
             <span class="pill" id="clock">--:--:--</span>
             <span class="pill"
                 >confidence floor
-                <span style="color: var(--red)">0.62</span></span
+                <span id="floor-value" style="color: var(--red)"
+                    >0.62</span
+                ></span
             >
         </header>
 
@@ -967,7 +1035,11 @@
                         >
                         <div class="sig" id="moment-sig"></div>
                     </div>
-                    <span class="dismiss" id="moment-dismiss" title="dismiss"
+                    <span
+                        class="dismiss"
+                        id="moment-dismiss"
+                        title="dismiss"
+                        aria-label="Dismiss hedge notification"
                         >&times;</span
                     >
                 </div>
@@ -1029,11 +1101,25 @@
 
         <script>
             "use strict";
-            var FLOOR = 0.62;
+            // Defaults used until /state delivers the live, config-derived
+            // values (and as a fallback if the worker is older than this
+            // schema addition or misconfigured). gate_floor is genuinely
+            // per-persona server-side (Aggressive=0.50, Balanced=0.62,
+            // Defensive=0.74) and overridable via GATE_FLOOR env, so the live
+            // value is authoritative whenever /state provides one.
+            var FLOOR_DEFAULT = 0.62;
+            var PROGRAM_ID_DEFAULT =
+                "FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh";
+            var floor = FLOOR_DEFAULT;
+            var programId = PROGRAM_ID_DEFAULT;
             var POLL_MS = 800;
-            var PROGRAM_ID = "FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh";
-            var SOLSCAN_PROG =
-                "https://solscan.io/account/" + PROGRAM_ID + "?cluster=devnet";
+            function solscanProgramUrl() {
+                return (
+                    "https://solscan.io/account/" +
+                    encodeURIComponent(programId) +
+                    "?cluster=devnet"
+                );
+            }
             function solscanTx(sig) {
                 return (
                     "https://solscan.io/tx/" +
@@ -1074,6 +1160,7 @@
                 healthDot: $("health-dot"),
                 healthText: $("health-text"),
                 clock: $("clock"),
+                floorValue: $("floor-value"),
                 cardsWrap: $("cards-wrap"),
                 marketCount: $("market-count"),
                 auditList: $("audit-list"),
@@ -1104,11 +1191,24 @@
             // Keyed by market_id.
             var fired = {};
             // signature keyed by the blake3 audit_hash (= dispatch.audit_key = AuditEntry.audit_hash).
-            // Populated in firePacket, consumed in rowHtml so the audit trail can link to
-            // the REAL on-chain tx for hedges fired in this session.
+            // Populated in firePacket, consumed by the audit row builder so the audit trail
+            // can link to the REAL on-chain tx for hedges fired in this session.
             var sigByHash = {};
-            var seenIntents = {};
             var polling = false;
+
+            // ---- keyed DOM diff state ----
+            // renderMarkets and renderAudit used to rebuild entire innerHTML every
+            // poll (800ms), which reset in-flight CSS transitions (notably the
+            // conf-fill width animation), wiped hover/focus on inner links, and
+            // could re-trigger the audit flash animation. We now keep stable
+            // node identity per key (market_id for cards, intent_id for audit
+            // rows) and update each node's content in place. Outer node identity
+            // persists across polls, so scroll position, hover, and one-shot
+            // animations all stabilise. This is the "diff children by key"
+            // fallback the plan endorses — correctness over a full virtual DOM.
+            var cardNodes = new Map(); // market_id -> card element
+            var cardsContainer = null; // <div class="cards">, lazily created
+            var auditNodes = new Map(); // intent_id -> audit-row element
 
             // ---- business helpers ----
             function isNum(n) {
@@ -1183,7 +1283,7 @@
             }
             function clearedFloor(gate, action) {
                 return (
-                    action === "EXECUTE_HEDGE" && isNum(gate) && gate >= FLOOR
+                    action === "EXECUTE_HEDGE" && isNum(gate) && gate >= floor
                 );
             }
 
@@ -1272,29 +1372,120 @@
                 }
             }
 
+            // Lazily ensure the <div class="cards"> container exists inside
+            // cardsWrap. Returns the container. Wipes any stale placeholder
+            // (e.g. the "No markets yet" empty state) when transitioning into
+            // a populated render.
+            function ensureCardsContainer() {
+                if (cardsContainer) return cardsContainer;
+                cardsContainer = document.createElement("div");
+                cardsContainer.className = "cards";
+                els.cardsWrap.innerHTML = "";
+                els.cardsWrap.appendChild(cardsContainer);
+                return cardsContainer;
+            }
+
+            // Tear down all card nodes (used when markets go to empty).
+            function clearCards() {
+                cardNodes.clear();
+                if (cardsContainer) {
+                    cardsContainer.remove();
+                    cardsContainer = null;
+                }
+            }
+
+            // Keyed DOM diff: reuse the card node for each market_id across
+            // polls (so scroll position, hover, and the pulse class persist),
+            // only rebuilding a node's innerHTML when its market is present.
+            // Insertion order tracks the sorted market_id order so the list
+            // stays deterministic without a full innerHTML nuke.
             function renderMarkets(markets) {
                 els.marketCount.textContent =
                     markets.length +
                     " market" +
                     (markets.length === 1 ? "" : "s");
                 if (!markets.length) {
-                    els.cardsWrap.innerHTML =
-                        '<div class="empty">' +
-                        '<div class="big">No markets yet</div>' +
-                        '<div class="hint">Set two divergent odds below and click <b>Fire packet</b>. The brain scores the mispricing and, if confident, hedges on-chain.</div>' +
-                        "</div>";
+                    clearCards();
+                    if (!els.cardsWrap.querySelector(".empty")) {
+                        els.cardsWrap.innerHTML =
+                            '<div class="empty">' +
+                            '<div class="big">No markets yet</div>' +
+                            '<div class="hint">Set two divergent odds below and click <b>Fire packet</b>. The brain scores the mispricing and, if confident, hedges on-chain.</div>' +
+                            "</div>";
+                    }
                     return;
                 }
                 var sorted = markets.slice().sort(function (a, b) {
                     return a.market_id.localeCompare(b.market_id);
                 });
-                els.cardsWrap.innerHTML =
-                    '<div class="cards">' +
-                    sorted.map(cardHtml).join("") +
-                    "</div>";
+                var container = ensureCardsContainer();
+                // Drop the empty placeholder if we are transitioning 0 -> N.
+                var emptyPh = els.cardsWrap.querySelector(".empty");
+                if (emptyPh) emptyPh.remove();
+
+                var incoming = new Set(
+                    sorted.map(function (m) {
+                        return m.market_id;
+                    }),
+                );
+                // Remove dropped cards (markets no longer in /state).
+                cardNodes.forEach(function (node, mid) {
+                    if (!incoming.has(mid)) {
+                        node.remove();
+                        cardNodes.delete(mid);
+                    }
+                });
+
+                // Insert/update in sorted order. For each market, reuse the
+                // existing node (update in place) or create a fresh one, then
+                // move it to the correct position relative to its predecessor.
+                var prev = null;
+                sorted.forEach(function (m) {
+                    var node = cardNodes.get(m.market_id);
+                    if (node) {
+                        updateCard(node, m);
+                    } else {
+                        node = createCard(m);
+                        cardNodes.set(m.market_id, node);
+                    }
+                    var wantSibling = prev
+                        ? prev.nextSibling
+                        : container.firstChild;
+                    if (wantSibling !== node) {
+                        container.insertBefore(node, wantSibling);
+                    }
+                    prev = node;
+                });
             }
 
-            function cardHtml(m) {
+            // Class for the outer card div, driven by the verdict action.
+            function cardOuterClass(action) {
+                var cls = actionClass(action);
+                return cls === "hedge"
+                    ? "card hedge"
+                    : cls === "hold"
+                      ? "card hold"
+                      : "card";
+            }
+
+            function createCard(m) {
+                var node = document.createElement("div");
+                node.className = cardOuterClass(m.last_action);
+                node.setAttribute("data-mid", m.market_id);
+                node.innerHTML = cardInnerHtml(m);
+                return node;
+            }
+
+            function updateCard(node, m) {
+                // Preserve a still-running pulse class so the one-shot
+                // highlight from pulseCard isn't cut short by the next poll.
+                var pulsing = node.classList.contains("pulse");
+                node.className =
+                    cardOuterClass(m.last_action) + (pulsing ? " pulse" : "");
+                node.innerHTML = cardInnerHtml(m);
+            }
+
+            function cardInnerHtml(m) {
                 var cls = actionClass(m.last_action);
                 var f = fired[m.market_id] || {};
                 var hasBiz = isNum(f.tx) && isNum(f.oc);
@@ -1327,7 +1518,7 @@
                             '<span class="reason">&mdash; confidence ' +
                             fmt4(m.last_gate) +
                             " below floor " +
-                            FLOOR +
+                            floor +
                             "</span>" +
                             "</div>";
                     }
@@ -1396,7 +1587,7 @@
                 var gatePct = isNum(m.last_gate)
                     ? clamp(m.last_gate * 100, 0, 100)
                     : 0;
-                var floorPct = FLOOR * 100;
+                var floorPct = floor * 100;
                 var fillCls = cleared
                     ? "hedge"
                     : cls === "hold"
@@ -1431,7 +1622,7 @@
                     '%"></div>' +
                     "</div>" +
                     '<div class="conf-foot"><span>0</span><span style="color:var(--red)">floor ' +
-                    FLOOR +
+                    floor +
                     "</span><span>1</span></div>" +
                     "</div>";
 
@@ -1449,14 +1640,11 @@
                     "</b></span>" +
                     "</div>";
 
-                var cardCls =
-                    cls === "hedge" ? "hedge" : cls === "hold" ? "hold" : "";
+                // NOTE: returns the INNER content only (card-head + biz + conf
+                // + engine). The outer <div class="card ..."> wrapper is owned
+                // by createCard/updateCard so the node identity persists across
+                // polls (keyed diff).
                 return (
-                    '<div class="card ' +
-                    cardCls +
-                    '" data-mid="' +
-                    escapeAttr(m.market_id) +
-                    '">' +
                     '<div class="card-head">' +
                     '<span class="mid">' +
                     escapeHtml(m.market_id) +
@@ -1473,34 +1661,114 @@
                     "</div>" +
                     bizHtml +
                     confHtml +
-                    engineHtml +
-                    "</div>"
+                    engineHtml
                 );
             }
 
+            // Tear down all audit row nodes (used when audit goes to empty).
+            function clearAuditRows() {
+                auditNodes.forEach(function (n) {
+                    n.remove();
+                });
+                auditNodes.clear();
+            }
+
+            // Keyed DOM diff for the audit feed, keyed on intent_id. A row is
+            // "new" iff its intent_id is not yet in auditNodes; new rows get
+            // the one-shot flash class on creation. Existing rows update in
+            // place (content is effectively immutable per intent_id, but we
+            // refresh innerHTML in case a signature landed after the first
+            // render). Sorted newest-first; dropped rows are removed.
             function renderAudit(entries) {
                 els.auditCount.textContent =
                     entries.length +
                     " entr" +
                     (entries.length === 1 ? "y" : "ies");
                 if (!entries.length) {
-                    els.auditList.innerHTML =
-                        '<div class="empty" style="padding:30px 16px"><div class="hint">No decisions yet &mdash; fire a packet.</div></div>';
+                    clearAuditRows();
+                    if (!els.auditList.querySelector(".empty")) {
+                        els.auditList.innerHTML =
+                            '<div class="empty" style="padding:30px 16px"><div class="hint">No decisions yet &mdash; fire a packet.</div></div>';
+                    }
                     return;
                 }
                 var sorted = entries.slice().sort(function (a, b) {
                     return (b.ts_ms || 0) - (a.ts_ms || 0);
                 });
-                els.auditList.innerHTML = sorted.map(rowHtml).join("");
+                var emptyPh = els.auditList.querySelector(".empty");
+                if (emptyPh) emptyPh.remove();
+
+                var incoming = new Set();
+                sorted.forEach(function (e) {
+                    if (e.intent_id) incoming.add(e.intent_id);
+                });
+                // Remove dropped rows (evicted from the /audit ring window).
+                auditNodes.forEach(function (node, iid) {
+                    if (!incoming.has(iid)) {
+                        node.remove();
+                        auditNodes.delete(iid);
+                    }
+                });
+
+                // Insert/update in newest-first order.
+                var prev = null;
+                sorted.forEach(function (e, idx) {
+                    // Empty intent_id falls back to a positional key so empty
+                    // entries still render without colliding.
+                    var key = e.intent_id || "~idx" + idx;
+                    var node = auditNodes.get(key);
+                    if (node) {
+                        updateAuditRow(node, e);
+                    } else {
+                        node = createAuditRow(e);
+                        auditNodes.set(key, node);
+                    }
+                    var wantSibling = prev
+                        ? prev.nextSibling
+                        : els.auditList.firstChild;
+                    if (wantSibling !== node) {
+                        els.auditList.insertBefore(node, wantSibling);
+                    }
+                    prev = node;
+                });
             }
 
-            function rowHtml(e) {
+            function auditRowOuterClass(action) {
+                var cls = actionClass(action);
+                return "audit-row " + cls;
+            }
+
+            function createAuditRow(e) {
+                var node = document.createElement("div");
                 var cls = actionClass(e.action);
-                var isNew = e.intent_id && !seenIntents[e.intent_id];
-                if (e.intent_id) seenIntents[e.intent_id] = true;
-                var flash = isNew
-                    ? " flash" + (cls === "hedge" ? "" : "-hold")
-                    : "";
+                // One-shot flash on creation only.
+                node.className =
+                    auditRowOuterClass(e.action) +
+                    " flash" +
+                    (cls === "hedge" ? "" : "-hold");
+                node.innerHTML = auditRowInnerHtml(e);
+                return node;
+            }
+
+            function updateAuditRow(node, e) {
+                var cls = actionClass(e.action);
+                // Preserve a still-running flash class so the one-shot
+                // animation isn't cut short by the next poll.
+                var flashing =
+                    node.classList.contains("flash") ||
+                    node.classList.contains("flash-hold");
+                node.className =
+                    auditRowOuterClass(e.action) +
+                    (flashing
+                        ? cls === "hedge"
+                            ? " flash"
+                            : " flash-hold"
+                        : "");
+                node.innerHTML = auditRowInnerHtml(e);
+            }
+
+            function auditRowInnerHtml(e) {
+                var cls = actionClass(e.action);
 
                 // The audit trail links to the REAL on-chain tx when we captured a signature
                 // for this audit_hash during the session. Otherwise it falls back to the
@@ -1514,7 +1782,7 @@
                           solscanTx(sig) +
                           '" target="_blank" rel="noopener">view tx &#8599;</a>'
                         : '<a href="' +
-                          SOLSCAN_PROG +
+                          solscanProgramUrl() +
                           '" target="_blank" rel="noopener">program &#8599;</a>';
                     hashBit =
                         '<div class="audit-hash">' +
@@ -1528,11 +1796,12 @@
                         txLink +
                         "</div>";
                 }
+                // NOTE: returns the INNER content only. The outer
+                // <div class="audit-row ..."> wrapper is owned by
+                // createAuditRow/updateAuditRow so node identity persists
+                // across polls (keyed diff), letting the one-shot flash
+                // animation and scroll position stabilise.
                 return (
-                    '<div class="audit-row ' +
-                    cls +
-                    flash +
-                    '">' +
                     '<div class="audit-top">' +
                     '<span class="badge ' +
                     cls +
@@ -1558,8 +1827,7 @@
                     fmt2(e.spread_delta) +
                     "</b></span>" +
                     "</div>" +
-                    hashBit +
-                    "</div>"
+                    hashBit
                 );
             }
 
@@ -1578,8 +1846,25 @@
                         setHealth(true);
                         var s = results[0],
                             a = results[1];
-                        if (s && s.ok && s.result)
+                        if (s && s.ok && s.result) {
+                            // Sync live config so the dashboard never silently
+                            // lies about the floor under a non-Balanced persona
+                            // or a custom GATE_FLOOR env override, and so audit
+                            // links track the configured program id. Falls back
+                            // to the hardcoded defaults if /state omits them
+                            // (pre-upgrade worker or best-effort config miss).
+                            if (isNum(s.result.gate_floor)) {
+                                floor = s.result.gate_floor;
+                                els.floorValue.textContent = floor.toFixed(2);
+                            }
+                            if (
+                                s.result.program_id &&
+                                typeof s.result.program_id === "string"
+                            ) {
+                                programId = s.result.program_id;
+                            }
                             renderMarkets(s.result.markets || []);
+                        }
                         if (a && a.ok && a.result)
                             renderAudit(a.result.entries || []);
                     })
@@ -1714,7 +1999,7 @@
                                 '<span class="act" style="color:var(--amber)">NO TRADE (gate ' +
                                     fmt4(ev.gate) +
                                     " &lt; floor " +
-                                    FLOOR +
+                                    floor +
                                     ")</span> &middot; gap " +
                                     gap.toFixed(2),
                                 "",
