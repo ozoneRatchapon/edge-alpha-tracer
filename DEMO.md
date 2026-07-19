@@ -150,7 +150,24 @@ log), follow `.docs/05_demo_runbook.md` §2–3.
 
 ---
 
-## Validated on devnet (2026-07-19)
+## Validated on devnet
+
+### 2026-07-20 — FIFA World Cup 2026 Final label (`fifa-wc-2026-final-esp-arg`)
+
+| What                | Value                                                |
+|---------------------|------------------------------------------------------|
+| market_id           | `fifa-wc-2026-final-esp-arg` (Spain vs Argentina, Final) |
+| Program ID          | `FjNg9JtskvYNSMhimG3daDK5LmrqKnJ6x8pzK94s4osh`       |
+| Relayer signer      | `9Bz7p4RWdX7eaR4hFUeCc7aSZjDHsie8q1u8imwavkBN`       |
+| Signature           | `5yCpSPUr5QXUck7xbCHX7rW5DpPwCmXv2fZVNu4LMBrgx7ZyHzFiPQGH7U56DDQSKVACyxgpPkWhTFGE43RvJFr3` |
+| Confirmation        | Finalized · Status: Ok                               |
+| market_id on-chain  | literal `fifa-wc-2026-final-esp-arg` in instruction data (verified via `getTransaction` base64 decode) |
+| Fee payer balance   | 0.5240 → 0.5206 SOL (real fees + 1 new PDA rent)     |
+| Gate (AGGRESSIVE)   | 0.6589 (> floor 0.62)                                |
+| Threshold           | 0.1495                                               |
+| side / size         | `SHORT_ONCHAIN` · 164.72                             |
+
+### 2026-07-19 — historical (synthetic `demo-bra-arg` label)
 
 | What                | Value                                                |
 |---------------------|------------------------------------------------------|
