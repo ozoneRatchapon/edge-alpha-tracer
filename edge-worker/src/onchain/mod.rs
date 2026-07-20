@@ -59,3 +59,8 @@ pub mod instruction;
 /// pinned against a `solana-sdk` fixture (bump 255; Q1 curve-check deviation
 /// documented in the module).
 pub mod pda;
+
+/// Phase 2 — hand-rolled Solana legacy message wire format (compact-u16
+/// arrays + header + account keys + blockhash + instruction). Byte-parity
+/// pinned against a `solana-sdk` `Message::serialize` fixture.
+pub mod wire;
