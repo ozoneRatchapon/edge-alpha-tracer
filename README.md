@@ -239,6 +239,30 @@ Secrets (set with `wrangler secret put`, never committed):
                               renewals; obtained from POST /api/token/activate after the
                               on-chain subscribe transaction confirms.
     SOLANA_INTENT_BROKER_URL  relayer/signer endpoint for EXECUTE_HEDGE intents
+                              (SIGN_MODE=relayer only; see below).
+    RELAYER_SEED              Plan 002 — worker-resident signer (SIGN_MODE=worker only).
+                              The 32-byte Ed25519 seed as LOWERCASE HEX (64 chars) the
+                              worker signs with. Mainnet hazard: no process boundary
+                              between brain and signer — keep on devnet / demo.
+    SOLANA_RPC_URL            Plan 002 — Solana JSON-RPC endpoint the worker broadcasts
+                              via when SIGN_MODE=worker (e.g. https://api.devnet.solana.com).
+
+Worker-resident signer (Plan 002, `SIGN_MODE`):
+
+    SIGN_MODE=relayer         default (production). EXECUTE_HEDGE intents POST to
+                              `SOLANA_INTENT_BROKER_URL`; the native relayer signs +
+                              broadcasts and returns `{ signature, relayer_pubkey }`.
+                              Byte-untouched when `SIGN_MODE` is unset or `relayer`.
+    SIGN_MODE=worker          free-tier / dev / demo. The worker signs + submits
+                              in-process via V8 SubtleCrypto (Ed25519 + SHA-256) and
+                              JSON-RPC `sendTransaction`, reading `RELAYER_SEED` +
+                              `SOLANA_RPC_URL`. If either is unset the intent is
+                              recorded but not dispatched (record-only, like an unset
+                              broker URL). Phase 0 (issue 003) proved V8 SubtleCrypto
+                              produces byte-identical Ed25519 signatures to
+                              `ed25519-dalek`; the full port is byte-parity tested
+                              against `solana-sdk` (instruction data, PDA, message,
+                              transaction assembly). Mainnet stays `SIGN_MODE=relayer`.
 
 KV binding:
 
