@@ -24,3 +24,28 @@ TXLINE_API_TOKEN=PASTE_API_TOKEN_HERE
 # the relayerd dev server; for a deployed worker, set this to the relayer's
 # public URL via `wrangler secret put`.
 SOLANA_INTENT_BROKER_URL=http://127.0.0.1:8788
+
+# ============================================================================
+# Plan 002 — worker-resident signer port (SIGN_MODE=worker only).
+# Set SIGN_MODE=worker in wrangler.jsonc `vars` to route EXECUTE_HEDGE intents
+# through the in-worker sign+submit path instead of the relayer.
+# ============================================================================
+
+# Where EXECUTE_HEDGE intents are signed + submitted. `relayer` (default,
+# production) uses SOLANA_INTENT_BROKER_URL above; `worker` signs in-process.
+# Case-insensitive; unset defaults to relayer.
+SIGN_MODE=relayer
+
+# Solana JSON-RPC endpoint the worker broadcasts via when SIGN_MODE=worker.
+# Devnet for the demo path:
+#     wrangler secret put SOLANA_RPC_URL  ->  https://api.devnet.solana.com
+SOLANA_RPC_URL=https://api.devnet.solana.com
+
+# The 32-byte Ed25519 seed the worker-resident signer signs with, as LOWERCASE
+# HEX (64 chars) — not base58. Generate a devnet keypair and paste its 32-byte
+# seed hex:
+#     solana-keygen new --no-bip39-passphrase -o devnet-keypair.json
+#     # the seed is the first 32 bytes (64 hex chars) of the 64-byte file.
+# Mainnet hazard: no process boundary between brain and signer (Plan 002 risk
+# R5) — keep this on devnet / demo only; mainnet stays SIGN_MODE=relayer.
+RELAYER_SEED=PASTE_64_CHAR_LOWERCASE_HEX_SEED_HERE

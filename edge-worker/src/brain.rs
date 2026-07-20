@@ -159,6 +159,11 @@ mod tests {
             txline_poll_timeout_ms: crate::config::DEFAULT_TXLINE_POLL_TIMEOUT_MS,
             solana_intent_broker_url: None,
             solana_program_id: "prog-test".to_string(),
+            // Plan 002: default to the relayer path; brain tests never exercise
+            // the signer, so the worker-path bindings stay unset (record-only).
+            sign_mode: crate::config::SignMode::Relayer,
+            solana_rpc_url: None,
+            relayer_seed: None,
             persona,
             risk: RiskParams::default(),
         }

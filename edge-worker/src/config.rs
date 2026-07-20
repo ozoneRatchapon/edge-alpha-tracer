@@ -9,6 +9,31 @@
 use katgpt_core::{RiskParams, RiskPersona};
 use worker::{Env, Error, Result};
 
+/// Where `EXECUTE_HEDGE` intents are signed + submitted (Plan 002 §2 D1).
+///
+/// - [`Relayer`](SignMode::Relayer) (default, production): the worker POSTs the
+///   intent JSON to `SOLANA_INTENT_BROKER_URL`; the native relayer on Fly.io
+///   signs + broadcasts and returns `{ signature, relayer_pubkey }`. The
+///   existing `execution::send_to_broker` path, byte-untouched.
+/// - [`Worker`](SignMode::Worker) (free-tier / dev / demo): the worker signs +
+///   submits in-process via SubtleCrypto + `sendTransaction`, reading
+///   `RELAYER_SEED` and `SOLANA_RPC_URL`. The native relayer is bypassed.
+///
+/// A Worker secret has no process boundary between the brain and the signer
+/// (Plan 002 risk R5), so `Worker` is the devnet / demo mode, never the
+/// mainnet default. The seam is a single `match` in
+/// `execution::send_to_broker`; the relayer HTTP path stays byte-identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignMode {
+    /// Sign + submit via the native relayer at `SOLANA_INTENT_BROKER_URL`
+    /// (production default). Preserves today's behaviour when `SIGN_MODE` is
+    /// unset.
+    Relayer,
+    /// Sign + submit in-worker via SubtleCrypto + JSON-RPC `sendTransaction`.
+    /// Requires `RELAYER_SEED` + `SOLANA_RPC_URL` (Plan 002 §2 D8).
+    Worker,
+}
+
 /// Typed view of every environment binding the worker reads.
 ///
 /// `EdgeConfig` is the single source of truth consumed by the ingestion,
@@ -45,6 +70,20 @@ pub struct EdgeConfig {
     pub solana_intent_broker_url: Option<Secret>,
     /// Layer 3 — target Solana program id the relayer hands the intent to.
     pub solana_program_id: String,
+    /// Layer 3 — where `EXECUTE_HEDGE` intents are signed + submitted
+    /// (Plan 002 §2 D1). [`SignMode::Relayer`] (default) routes through
+    /// [`Self::solana_intent_broker_url`]; [`SignMode::Worker`] signs in-process
+    /// and requires [`Self::relayer_seed`] + [`Self::solana_rpc_url`].
+    pub sign_mode: SignMode,
+    /// Layer 3 — Solana JSON-RPC endpoint (required when
+    /// [`Self::sign_mode`] == [`SignMode::Worker`]). `None` ⇒ the worker path
+    /// records the intent without dispatching (Plan 002 §2 D7 / risk R7).
+    pub solana_rpc_url: Option<Secret>,
+    /// Layer 3 — the 32-byte Ed25519 seed as hex (64 chars) the worker-resident
+    /// signer signs with (Plan 002 §2 D8). `None` ⇒ worker path records only.
+    /// Mainnet hazard: no process boundary between brain and signer (risk R5);
+    /// keep the worker path on devnet / demo.
+    pub relayer_seed: Option<Secret>,
     /// Brain Layer — risk persona (only used when `personality_composition`
     /// is enabled, which the worker always turns on).
     pub persona: RiskPersona,
@@ -95,6 +134,14 @@ impl EdgeConfig {
         let txline_token = optional_secret(env, "TXLINE_TOKEN")?;
         let txline_api_token = optional_secret(env, "TXLINE_API_TOKEN")?;
         let solana_intent_broker_url = optional_secret(env, "SOLANA_INTENT_BROKER_URL")?;
+        // Plan 002 §2 D1/D7/D8: the worker-resident signer bindings. All three
+        // are optional at boot; the dispatch layer (execution::send_to_broker)
+        // validates them per-tick when sign_mode == Worker, so a missing
+        // RELAYER_SEED / SOLANA_RPC_URL degrades to record-only (risk R5) and
+        // never fails the whole worker.
+        let solana_rpc_url = optional_secret(env, "SOLANA_RPC_URL")?;
+        let relayer_seed = optional_secret(env, "RELAYER_SEED")?;
+        let sign_mode = parse_sign_mode(&optional_var(env, "SIGN_MODE")?)?;
 
         let txline_poll_timeout_ms = parse_u32(
             env,
@@ -121,6 +168,9 @@ impl EdgeConfig {
             txline_poll_timeout_ms,
             solana_intent_broker_url,
             solana_program_id,
+            sign_mode,
+            solana_rpc_url,
+            relayer_seed,
             persona,
             risk,
         })
@@ -243,6 +293,24 @@ fn parse_persona(raw: &str) -> Result<RiskPersona> {
     }
 }
 
+/// Parse the `SIGN_MODE` binding into a [`SignMode`] (Plan 002 §2 D1).
+///
+/// Mirrors [`parse_persona`] in shape but lowercases (the values read more
+/// naturally lowercase): case-insensitive, blank defaults to the
+/// production-safe [`SignMode::Relayer`] (today's behaviour, preserved byte-
+/// for-byte). An unknown value fails loudly at first request so a typo never
+/// silently disables the worker path — or worse, silently routes mainnet
+/// traffic through it.
+fn parse_sign_mode(raw: &str) -> Result<SignMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "relayer" => Ok(SignMode::Relayer),
+        "worker" => Ok(SignMode::Worker),
+        other => Err(Error::from(format!(
+            "unknown SIGN_MODE `{other}`; expected RELAYER | WORKER"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +332,23 @@ mod tests {
         );
         assert_eq!(parse_persona("Defensive").unwrap(), RiskPersona::Defensive);
         assert!(parse_persona("rouge").is_err());
+    }
+
+    #[test]
+    fn sign_mode_parser_defaults_to_relayer_and_is_case_insensitive() {
+        // Blank / whitespace ⇒ Relayer (the production default; preserves
+        // today's behaviour when SIGN_MODE is unset — risk R2).
+        assert_eq!(parse_sign_mode("").unwrap(), SignMode::Relayer);
+        assert_eq!(parse_sign_mode("   ").unwrap(), SignMode::Relayer);
+        // Explicit, case-insensitive both ways.
+        assert_eq!(parse_sign_mode("relayer").unwrap(), SignMode::Relayer);
+        assert_eq!(parse_sign_mode("RELAYER").unwrap(), SignMode::Relayer);
+        assert_eq!(parse_sign_mode("worker").unwrap(), SignMode::Worker);
+        assert_eq!(parse_sign_mode("WORKER").unwrap(), SignMode::Worker);
+        assert_eq!(parse_sign_mode("  Worker ").unwrap(), SignMode::Worker);
+        // Unknown value fails loudly — never silently switch the signing mode.
+        let err = parse_sign_mode("wroker").unwrap_err();
+        assert!(format!("{err}").contains("SIGN_MODE"));
     }
 
     #[test]
