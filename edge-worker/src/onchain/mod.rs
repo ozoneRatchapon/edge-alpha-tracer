@@ -47,3 +47,10 @@
 //!
 //! Submodules are added per Plan 002's phase ordering. The index below grows as
 //! each phase lands — see the plan's task list (T1–T15) for the build order.
+
+// --- Phase index ----------------------------------------------------------
+// Submodules register here as each phase of Plan 002 lands.
+
+/// Phase 1 — pure instruction `data` builder (discriminator + `ExecuteHedgeArgs`
+/// Borsh mirror). Byte-parity tested against `relayer::instruction`.
+pub mod instruction;

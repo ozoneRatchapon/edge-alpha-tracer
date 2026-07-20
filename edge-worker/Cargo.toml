@@ -43,7 +43,13 @@ blake3 = "1"
 # `bs58` encodes/decodes the base58 Solana account keys the wire format needs
 # (relayer pubkey, program id, recent blockhash). Both are pure Rust,
 # wasm-friendly, and already present in the transitive tree via `relayer`.
-borsh = "1"
+#
+# borsh 1.x gates the `BorshSerialize` derive macro behind the `derive` feature
+# (it is OFF by default, unlike 0.10). The relayer gets it transitively via
+# feature-unification through its solana/anchor tree; the worker has no such
+# enabler, so the feature must be explicit or `#[derive(BorshSerialize)]` won't
+# expand and `args.serialize(...)` won't resolve.
+borsh = { version = "1", features = ["derive"] }
 # bs58's latest line is 0.5.x (there is no 1.x on crates.io). Pinned to match
 # `relayer` (Cargo.toml L74) so the worker and relayer share one copy in the
 # transitive tree — no duplicate `bs58` in the wasm binary.
