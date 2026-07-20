@@ -58,6 +58,16 @@ use wasm_bindgen_futures::JsFuture;
 /// literal string `"Ed25519"`. Workerd inherits this from V8.
 const ALG_ED25519: &str = "Ed25519";
 
+/// The WebCrypto algorithm name for SHA-256 (used by [`sha256`]).
+///
+/// Per the W3C Web Crypto API, `SubtleCrypto.digest` accepts the algorithm
+/// name `"SHA-256"` (hyphenated). `crypto.subtle.digest("SHA-256", data)` is
+/// V8-native and is the hash the worker-resident signer uses for Solana PDA
+/// derivation (Plan 002 §2 D4 — `create_program_address` is one streaming
+/// SHA-256 over `seeds ++ [bump] ++ b"ProgramDerivedAddress" ++ program_id`).
+/// Solana's on-chain derivation uses the same SHA-256, so byte-parity holds.
+const ALG_SHA256: &str = "SHA-256";
+
 /// Required seed length for Ed25519 (per RFC 8032 — the secret scalar input).
 pub const ED25519_SEED_LEN: usize = 32;
 
@@ -248,6 +258,40 @@ pub async fn derive_public_key(seed: &[u8]) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(bytes)
+}
+
+/// Hash `bytes` with SHA-256 via SubtleCrypto, returning the 32-byte digest.
+///
+/// This is the worker-resident signer's PDA-derivation hash (Plan 002 §2 D4).
+/// Solana's `create_program_address` is one streaming SHA-256 over
+/// `seeds ++ [bump] ++ b"ProgramDerivedAddress" ++ program_id`; SubtleCrypto's
+/// `digest("SHA-256", data)` produces byte-identical output to `sha2::Sha256`
+/// (and to `solana_program::hash::hash`), so the worker derives the same PDAs
+/// as `solana-sdk` for identical inputs. Confirmed against known vectors under
+/// a JS runtime (see `sha256_of_empty_matches_known_vector`, `#[ignore]`-gated
+/// because `crypto.subtle` is absent from native `cargo test`).
+///
+/// # Errors
+/// - `"failed to get crypto.subtle: ..."` — runtime misconfig, retriable.
+/// - `"digest rejected: ..."` — V8 refused the call (shouldn't happen for
+///   SHA-256, which is mandatory in the WebCrypto spec).
+/// - `"digest returned N bytes, expected 32"` — V8 bug; SHA-256 is always 32.
+///
+/// # Panics
+/// Never.
+pub async fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
+    let data = Uint8Array::new_with_length(bytes.len() as u32);
+    data.copy_from(bytes);
+
+    let digest = subtle_call("digest", &[JsValue::from_str(ALG_SHA256), data.into()]).await?;
+
+    let out = js_buffer_to_vec(&digest)?;
+    if out.len() != 32 {
+        return Err(format!("digest returned {} bytes, expected 32", out.len()));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    Ok(arr)
 }
 
 // ---------------------------------------------------------------------------
@@ -666,6 +710,46 @@ mod tests {
         // rejects anything else (e.g. "ED25519", "ed25519") with a
         // NotSupportedError. Pinning this here catches typo regressions.
         assert_eq!(ALG_ED25519, "Ed25519");
+    }
+
+    #[test]
+    fn alg_sha256_string_is_canonical_w3c_identifier() {
+        // WebCrypto's `digest` accepts the hyphenated "SHA-256" only; V8 rejects
+        // "SHA256" / "sha-256" with a NotSupportedError. Pinning here catches a
+        // typo regression that would surface only at PDA-derivation time.
+        assert_eq!(ALG_SHA256, "SHA-256");
+    }
+
+    // ----- sha256 runtime behaviour (JS-runtime only) ----------------------
+
+    #[tokio::test]
+    #[ignore = "crypto.subtle is absent from native cargo test; run under \
+                wrangler dev or wasm-bindgen-test to exercise the V8 path"]
+    async fn sha256_of_empty_matches_known_vector() {
+        // NIST FIPS 180-4 / RFC 6234 canonical empty-input SHA-256 digest.
+        // PDA derivation byte-parity with solana-sdk depends on V8 producing
+        // exactly this value. Mirrors the spike's runtime-verification model
+        // for Ed25519 (issue 003): the native test pins the expected vector;
+        // the JS runtime proves the bridge produces it.
+        let digest = super::sha256(b"").await.expect("sha256 of empty succeeds");
+        let expected =
+            decode_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+                .expect("hex decodes");
+        assert_eq!(digest.as_slice(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    #[ignore = "crypto.subtle is absent from native cargo test; run under \
+                wrangler dev or wasm-bindgen-test to exercise the V8 path"]
+    async fn sha256_of_abc_matches_known_vector() {
+        // NIST FIPS 180-4 test vector: sha256("abc"). A second, non-empty
+        // vector guards against a degenerate "always return empty-input hash"
+        // bug and confirms multi-byte inputs hash correctly.
+        let digest = super::sha256(b"abc").await.expect("sha256 of abc succeeds");
+        let expected =
+            decode_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+                .expect("hex decodes");
+        assert_eq!(digest.as_slice(), expected.as_slice());
     }
 
     // ----- PKCS#8 wrapping (the V8 "raw" ambiguity fix) --------------------

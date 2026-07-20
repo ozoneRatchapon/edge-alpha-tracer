@@ -1093,6 +1093,8 @@ dependencies = [
  "katgpt-core",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "worker",

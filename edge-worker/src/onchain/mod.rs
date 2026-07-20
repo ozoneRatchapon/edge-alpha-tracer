@@ -54,3 +54,8 @@
 /// Phase 1 — pure instruction `data` builder (discriminator + `ExecuteHedgeArgs`
 /// Borsh mirror). Byte-parity tested against `relayer::instruction`.
 pub mod instruction;
+
+/// Phase 2 — Solana PDA derivation via SubtleCrypto `SHA-256`. Byte-parity
+/// pinned against a `solana-sdk` fixture (bump 255; Q1 curve-check deviation
+/// documented in the module).
+pub mod pda;

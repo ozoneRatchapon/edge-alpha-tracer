@@ -78,6 +78,19 @@ wasm-bindgen = "0.2"
 # Native-only test helpers; never compiled into the wasm payload.
 serde_json = "1"
 
+# `#[tokio::test]` for the worker's JS-runtime-only `#[ignore]` tests on the
+# SubtleCrypto bridge (e.g. `sha256_of_empty_matches_known_vector`). tokio is
+# already in the transitive tree; declaring it directly brings the `macros` +
+# `rt` features into the test build. Dev-deps never reach the wasm payload.
+tokio = { version = "1", features = ["macros", "rt"] }
+
+# Native SHA-256 reference for the PDA-derivation byte-parity test (Plan 002 T4)
+# and the discriminator three-way assertion (T11). The worker's wasm path hashes
+# via SubtleCrypto (`crate::subtle::sha256`); native `cargo test` has no
+# `crypto.subtle`, so these fixtures use `sha2` as the ground truth instead.
+# Dev-deps never reach the wasm payload, so this adds zero bytes to the bundle.
+sha2 = "0.10"
+
 # NOTE: the release profile is defined once at the workspace root so every member
 # (including the `katgpt-core` dependency) shares identical optimisation flags.
 # Per-member `[profile.*]` sections are ignored by Cargo and would produce a
