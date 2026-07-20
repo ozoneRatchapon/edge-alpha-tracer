@@ -352,11 +352,31 @@ mod tests {
     #[test]
     fn hedge_discriminator_is_the_known_anchor_value() {
         // Self-contained regression guard against an accidental edit of the
-        // constant. The full `sha256("global:execute_hedge")[..8]` derivation
-        // is asserted in `tests/onchain_byteparity.rs` (Plan 002 T11).
+        // constant (the literal form a typo would corrupt).
         assert_eq!(
             HEDGE_DISCRIMINATOR,
             [0x36, 0x47, 0x69, 0xe9, 0x2a, 0x97, 0x9a, 0x6e]
+        );
+    }
+
+    #[test]
+    fn hedge_discriminator_matches_sha256_of_anchor_method_name() {
+        // Three-way pin (Plan 002 T11): HEDGE_DISCRIMINATOR MUST equal the first
+        // 8 bytes of `sha256("global:execute_hedge")` — the Anchor method
+        // discriminator the on-chain `execute_hedge` handler dispatches on. The
+        // constant is also byte-identical to `relayer::instruction::HEDGE_DISCRIMINATOR`
+        // (verbatim copy) and the on-chain program's; this native `sha2` digest
+        // closes the third leg. Renaming the on-chain method breaks the wire
+        // contract, and this test is what surfaces a stale constant at `cargo
+        // test` time rather than at on-chain rejection time.
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"global:execute_hedge");
+        let digest = hasher.finalize();
+        assert_eq!(
+            &HEDGE_DISCRIMINATOR[..],
+            &digest[..8],
+            "discriminator must equal sha256(\"global:execute_hedge\")[..8]"
         );
     }
 
