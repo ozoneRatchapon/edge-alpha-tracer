@@ -69,3 +69,8 @@ pub mod wire;
 /// ++ message). Pure `assemble_transaction` byte-pinned natively; the async
 /// `build_signed_transaction` signs via `crate::subtle` (spike-proven parity).
 pub mod tx;
+
+/// Phase 4 — Solana JSON-RPC client (`getLatestBlockhash` + `sendTransaction`)
+/// over `worker::Fetch`, fire-and-forget broadcast. Pure response parsers
+/// fixture-tested natively; the async fetch wrappers run under a JS runtime.
+pub mod rpc;
