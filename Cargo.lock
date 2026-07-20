@@ -1086,6 +1086,8 @@ name = "edge-worker"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "borsh 1.8.0",
+ "bs58",
  "futures-util",
  "js-sys",
  "katgpt-core",

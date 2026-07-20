@@ -46,6 +46,7 @@ mod brain;
 mod config;
 mod execution;
 mod ingestion;
+mod onchain;
 mod pipeline;
 mod state;
 mod subtle;

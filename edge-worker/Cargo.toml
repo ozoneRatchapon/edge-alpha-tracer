@@ -36,6 +36,19 @@ serde_json = "1"
 # Isolated to this crate (not katgpt-core) so the core stays maximally portable.
 blake3 = "1"
 
+# Worker-resident signer port (Plan 002, issue 003 Phase 1-6).
+# `borsh` serializes `ExecuteHedgeArgs` byte-for-byte against the on-chain Anchor
+# layout (the args struct has two String fields — hand-rolling the compact-u32
+# length prefix invites a silent byte mismatch with the program's deserializer).
+# `bs58` encodes/decodes the base58 Solana account keys the wire format needs
+# (relayer pubkey, program id, recent blockhash). Both are pure Rust,
+# wasm-friendly, and already present in the transitive tree via `relayer`.
+borsh = "1"
+# bs58's latest line is 0.5.x (there is no 1.x on crates.io). Pinned to match
+# `relayer` (Cargo.toml L74) so the worker and relayer share one copy in the
+# transitive tree — no duplicate `bs58` in the wasm binary.
+bs58 = "0.5"
+
 # StreamExt for consuming `worker::ByteStream` chunk-by-chunk in the streaming
 # SSE ingestion path (`pipeline::run_tick_streaming`). Already in the dependency
 # tree transitively via `worker`; added directly so the trait is in scope without
