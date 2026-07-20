@@ -64,3 +64,8 @@ pub mod pda;
 /// arrays + header + account keys + blockhash + instruction). Byte-parity
 /// pinned against a `solana-sdk` `Message::serialize` fixture.
 pub mod wire;
+
+/// Phase 3 — assemble + sign the full wire transaction (signature compact-array
+/// ++ message). Pure `assemble_transaction` byte-pinned natively; the async
+/// `build_signed_transaction` signs via `crate::subtle` (spike-proven parity).
+pub mod tx;
