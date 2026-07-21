@@ -443,8 +443,8 @@ confusing RPC error. T7's recorded-fixture test catches the encoding choice.
 
 ## 7. Implementation Outcome
 
-**Status:** T1–T12 COMPLETE (all code, native byte-parity, quality gates green).
-T13 (devnet round-trip) + T14 (CPU budget) are **runtime-verification steps**
+**Status:** T1–T12 + T14(a) COMPLETE (all code, native byte-parity, quality gates green).
+T13 (devnet round-trip) + T14(b) (CPU-budget *measurement*) are **runtime-verification steps**
 that need `wrangler dev` + a devnet keypair + devnet SOL — they cannot run in a
 headless session and are handed off to the operator (runbooks below).
 
@@ -458,6 +458,9 @@ headless session and are handed off to the operator (runbooks below).
 - `d72456c` T7 — JSON-RPC client (blockhash + sendTransaction) + base64 encoder
 - `13c0a72` T8+T9+T10 — SIGN_MODE switch + config + secrets + execution seam
 - `41cf8f3` T11 — three-way discriminator pin (sha256(method))
+- `d415eb9` T15 — mark plan T1–T12 + T15 complete + README Configuration
+- `33b7291` T14(a) — CPU-budget instrumentation (`worker::Date::now()` deltas in
+  `dispatch_in_worker` + pure `onchain/cpu_budget::CpuBudget` accounting, 10 native tests)
 
 ### Deviations from plan (with rationale)
 
@@ -522,7 +525,7 @@ headless session and are handed off to the operator (runbooks below).
     (348-byte full-tx fixture, sig ++ msg).
   - discriminator (T11): constant == `sha256("global:execute_hedge")[..8]`.
 - **T13 — devnet round-trip: PENDING (runtime).** See runbook below.
-- **T14 — CPU budget: PENDING (runtime).** See runbook below.
+- **T14 — CPU budget: instrumentation COMPLETE (commit `33b7291`); measurement PENDING (runtime).** See runbook below.
 
 ### T13 runbook (devnet round-trip — operator step)
 
@@ -537,11 +540,25 @@ headless session and are handed off to the operator (runbooks below).
 
 ### T14 runbook (CPU budget — operator step)
 
-In `dispatch_in_worker`, wrap each stage with `worker::Date::now()` deltas
-(instruction build / PDA derive / sign / RPC round-trips / total). **Gate:** if
-total CPU (excl. network wait) exceeds ~5 ms, flag for the paid-tier note. PDA
-derivation (1 SubtleCrypto SHA-256 at bump 255 — the curve-check skip means no
-256-iteration loop) is the expected hotspot. Record the numbers here.
+**Instrumentation is already in place** (commit `33b7291`, code in
+`edge-worker/src/onchain/cpu_budget.rs` + capture points in
+`execution::dispatch_in_worker`). Each `EXECUTE_HEDGE` under `SIGN_MODE=worker`
+emits one `console_log` line of the form:
+
+```
+edge::worker-sign cpu-budget decode=0ms sign=1ms encode=0ms | net blockhash=80ms broadcast=200ms | cpu_total=1ms (free-tier cap 5ms): within budget
+```
+
+The operator step is **measure + record**:
+
+1. Run T13's runbook (so at least one worker-path tick fires).
+2. Grep the `wrangler dev` tail for `edge::worker-sign cpu-budget`.
+3. Confirm the verdict reads `within budget` (expected: PDA derivation is a
+   single SubtleCrypto SHA-256 at bump 255 — the curve-check skip means no
+   256-iteration loop — so `sign_ms` should read 0–2 ms).
+4. **Gate:** if `cpu_total` reads > 5 ms (`OVER-BUDGET — flag for paid tier`),
+   add the paid-tier note to §Known caveats. Otherwise no action.
+5. Paste one representative log line + the verdict here.
 
 ### Known caveats
 
