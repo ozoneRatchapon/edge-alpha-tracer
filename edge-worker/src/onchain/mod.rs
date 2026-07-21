@@ -74,3 +74,8 @@ pub mod tx;
 /// over `worker::Fetch`, fire-and-forget broadcast. Pure response parsers
 /// fixture-tested natively; the async fetch wrappers run under a JS runtime.
 pub mod rpc;
+
+/// T14 (Plan 002 §7) — CPU-budget accounting for the worker-resident signer
+/// path. Pure stage-delta + threshold-gate logic, unit-testable natively; the
+/// `worker::Date::now()` capture lives in `crate::execution::dispatch_in_worker`.
+pub mod cpu_budget;

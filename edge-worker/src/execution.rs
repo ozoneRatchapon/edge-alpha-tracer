@@ -29,6 +29,7 @@ use katgpt_core::{Action, AuditSnapshot, HedgeIntent};
 use worker::{Env, Fetch, Headers, Method, Request, RequestInit, Result};
 
 use crate::config::{EdgeConfig, SignMode};
+use crate::onchain::cpu_budget::CpuBudget;
 use crate::onchain::{rpc, tx};
 use crate::state::with_cache;
 use crate::subtle;
@@ -243,6 +244,13 @@ async fn dispatch_in_worker(
         }
     };
 
+    // T14 (Plan 002 §7) — CPU-budget instrumentation. Wall-clock deltas are
+    // captured between `await` points; on the Workers runtime each request is
+    // single-threaded and idle across awaits, so a sync block's wall-clock ≈
+    // its CPU time. Network round-trips are captured separately for log context
+    // but excluded from the free-tier gate (see `CpuBudget`).
+    let t0 = worker::Date::now().as_millis();
+
     // Decode the 32-byte Ed25519 seed from hex (Plan 002 §2 D8 / T10: hex, not
     // base58 — matches `subtle::decode_hex`, already unit-tested).
     let seed_bytes = subtle::decode_hex(seed_secret.as_str())
@@ -262,23 +270,45 @@ async fn dispatch_in_worker(
     let program_id = tx::decode_pubkey_b58(&intent.target_program_id)
         .map_err(|e| worker::Error::from(format!("edge::worker-sign program id decode: {e}")))?;
 
+    let t1 = worker::Date::now().as_millis();
+
     // Fresh blockhash → build + sign → broadcast. Each step's error carries the
     // greppable `edge::worker-sign` prefix so a failure is traceable in logs.
     let blockhash = rpc::get_latest_blockhash(rpc_secret.as_str())
         .await
         .map_err(|e| worker::Error::from(format!("edge::worker-sign blockhash: {e}")))?;
 
+    let t2 = worker::Date::now().as_millis();
+
     let signed = tx::build_signed_transaction(intent, &seed, &program_id, blockhash)
         .await
         .map_err(|e| worker::Error::from(format!("edge::worker-sign build+sign: {e}")))?;
+
+    let t3 = worker::Date::now().as_millis();
 
     let signature = rpc::send_transaction(rpc_secret.as_str(), &signed.wire_bytes)
         .await
         .map_err(|e| worker::Error::from(format!("edge::worker-sign broadcast: {e}")))?;
 
+    let t4 = worker::Date::now().as_millis();
+
     // The signer identity the worker signed with, base58-encoded for the
     // BrokerOutcome / dashboard surface.
     let relayer_pubkey = bs58::encode(&signed.signer_pubkey).into_string();
+
+    let t5 = worker::Date::now().as_millis();
+
+    // Assemble the per-stage deltas and surface the gate verdict. `saturating_sub`
+    // guards against any clock non-monotonicity; stages are independent so a
+    // zero reading for a sub-ms stage is expected (millisecond quantisation).
+    let budget = CpuBudget {
+        decode_ms: t1.saturating_sub(t0),
+        sign_ms: t3.saturating_sub(t2),
+        encode_ms: t5.saturating_sub(t4),
+        blockhash_ms: t2.saturating_sub(t1),
+        broadcast_ms: t4.saturating_sub(t3),
+    };
+    worker::console_log!("{}", budget.summary());
 
     Ok(Some(BrokerOutcome {
         status: 200,
