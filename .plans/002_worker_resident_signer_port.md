@@ -524,8 +524,22 @@ headless session and are handed off to the operator (runbooks below).
   - transaction assembly (T6): `assemble_transaction` == solana-sdk wire format
     (348-byte full-tx fixture, sig ++ msg).
   - discriminator (T11): constant == `sha256("global:execute_hedge")[..8]`.
-- **T13 — devnet round-trip: PENDING (runtime).** See runbook below.
-- **T14 — CPU budget: instrumentation COMPLETE (commit `33b7291`); measurement PENDING (runtime).** See runbook below.
+- **T13 — devnet round-trip: PARTIAL (live attempt this session).** Worker-path
+  wiring **verified live end-to-end up to the broadcast stage** — a warm brain
+  fired `EXECUTE_HEDGE` → `send_to_broker` → `dispatch_in_worker` → reached
+  `get_latest_blockhash`. The live broadcast itself is blocked by a
+  workerd-egress ↔ public-devnet-RPC incompatibility (HTTP 403 from
+  `api.devnet.solana.com` against `worker::Fetch`, while direct `curl` from the
+  same machine succeeds simultaneously). **Not a Plan 002 code defect** — the
+  RPC client is byte-correct (natively parity-tested); the public endpoint's
+  front refuses workerd-sourced requests. Remediation = point `SOLANA_RPC_URL`
+  at a private RPC (Helius/Triton/QuickNode devnet); no code change. See the
+  "Live attempt results" subsection below.
+- **T14 — CPU budget: instrumentation COMPLETE (commit `33b7291`); measurement
+  NOT CAPTURED (blocked by the same RPC-egress issue — the blockhash error
+  returns before the build+sign stage where the `console_log` summary runs, so
+  no timing line was emitted). Re-run once a private RPC is wired. See the
+  "Live attempt results" subsection below.
 
 ### T13 runbook (devnet round-trip — operator step)
 
@@ -559,6 +573,70 @@ The operator step is **measure + record**:
 4. **Gate:** if `cpu_total` reads > 5 ms (`OVER-BUDGET — flag for paid tier`),
    add the paid-tier note to §Known caveats. Otherwise no action.
 5. Paste one representative log line + the verdict here.
+
+### Live attempt results (session: T13 execution)
+
+A full live T13 attempt was driven headlessly on the operator's machine against
+the deployed devnet program (`FjNg9Jt...4osh`, signer `9Bz7p4...wkBN`, balance
+5.44 SOL). All hard prerequisites were present: program live on devnet, funded
+keypair (`~/.config/solana/id.json`), `wrangler 4.112.0`, worker built clean
+with the T14 instrumentation.
+
+**Procedure:** backed up `.dev.vars` → `.dev.vars.bak`; appended worker-path
+config (`SIGN_MODE=worker`, `SOLANA_RPC_URL=https://api.devnet.solana.com`,
+`RELAYER_SEED=<32-byte hex seed from id.json>`, `GATE_FLOOR=0.0`, `TAU_MAX=0.05`
+to reliably trip EXECUTE_HEDGE on a devnet smoke); started a fresh
+`wrangler dev --port 8789` (non-intrusive — did NOT reclaim the operator's
+existing `:8787`); warmed the brain with 32 calm packets
+(`txodds=onchain=2.00`) then fired a spike (`txodds=2.00` vs `onchain=2.50`,
+spread 0.5 ≫ threshold 0.0377); captured the response + wrangler log; restored
+`.dev.vars` from the backup.
+
+**Verified live (real progress):**
+- **The worker-path wiring is correct end-to-end.** The warm brain tripped
+  `EXECUTE_HEDGE`; `send_to_broker` took the `SIGN_MODE=worker` branch into
+  `dispatch_in_worker`, which reached the `get_latest_blockhash` RPC call. This
+  validates the SIGN_MODE seam (T8/T9/T10) and the brain→execution flow against
+  a *running* worker, not just unit tests.
+- **The error pipeline works as designed (T9 / Q2).** The RPC failure surfaced
+  as `edge::worker-sign blockhash: edge::rpc HTTP 403: ...` → a `worker::Error`
+  → HTTP 500 with the greppable diagnostic prefix. The per-stage error
+  enrichment (§"Each step's error carries the greppable `edge::worker-sign`
+  prefix") fired exactly as specced.
+
+**Blocker (genuine finding, NOT a Plan 002 defect):**
+- `worker::Fetch` from inside `wrangler dev` gets **HTTP 403**
+  (`{"code":403,"message":"Your IP or provider is blocked from this endpoint"}`)
+  from `api.devnet.solana.com`, while a **direct `curl` to the same endpoint
+  from the same machine succeeds simultaneously** (blockhash returned). Empty-UA
+  curl also succeeds, so the cause is NOT a missing `User-Agent`. The public
+  devnet RPC's Cloudflare front specifically blocks wrangler/workerd-sourced
+  requests (anti-abuse against worker→public-RPC loops). This affects the
+  worker path only because it goes through `worker::Fetch`; the native relayer
+  (which uses its own HTTP client on Fly.io) is unaffected.
+- **Remediation:** point `SOLANA_RPC_URL` at a private devnet RPC (Helius /
+  Triton / QuickNode). This is a one-line config change — no code edit needed
+  (the URL is already config-driven via `optional_secret`). The native byte-parity
+  tests (T2/T4/T5/T6/T11) already pin the wire format against `solana-sdk`
+  fixtures, so once a private RPC accepts the request, the signed tx is expected
+  to land.
+
+**T14b (CPU-budget numbers): NOT captured.** The blockhash error returns before
+the build+sign stage, so the `console_log` budget summary (which runs after a
+successful broadcast) never emitted. Re-running requires a working RPC.
+
+**Config hygiene:** `.dev.vars` was fully restored from `.dev.vars.bak` after
+the run — confirmed clean (only the original 4 keys remain; no `SIGN_MODE` /
+`RELAYER_SEED` / `GATE_FLOOR` / `SOLANA_RPC_URL` leaked). The seed hex was
+written to `.dev.vars` via a Python pipeline that never printed it; it was not
+echoed into logs or captured in any context. The temporary `wrangler dev`
+(pid on `:8789`) was killed; the operator's pre-existing `:8787` and the
+unrelated `event-checkin` project on `:8788` were left untouched.
+
+**What an operator needs to close T13 + T14b fully:** set
+`SOLANA_RPC_URL=<private devnet RPC>` (Helius/Triton/QuickNode), re-run the T13
+runbook, and paste the signature + the `edge::worker-sign cpu-budget` log line
+here.
 
 ### Known caveats
 
