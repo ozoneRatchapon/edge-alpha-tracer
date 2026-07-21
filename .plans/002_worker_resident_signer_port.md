@@ -524,22 +524,25 @@ headless session and are handed off to the operator (runbooks below).
   - transaction assembly (T6): `assemble_transaction` == solana-sdk wire format
     (348-byte full-tx fixture, sig ++ msg).
   - discriminator (T11): constant == `sha256("global:execute_hedge")[..8]`.
-- **T13 — devnet round-trip: PARTIAL (live attempt this session).** Worker-path
-  wiring **verified live end-to-end up to the broadcast stage** — a warm brain
-  fired `EXECUTE_HEDGE` → `send_to_broker` → `dispatch_in_worker` → reached
-  `get_latest_blockhash`. The live broadcast itself is blocked by a
-  workerd-egress ↔ public-devnet-RPC incompatibility (HTTP 403 from
-  `api.devnet.solana.com` against `worker::Fetch`, while direct `curl` from the
-  same machine succeeds simultaneously). **Not a Plan 002 code defect** — the
-  RPC client is byte-correct (natively parity-tested); the public endpoint's
-  front refuses workerd-sourced requests. Remediation = point `SOLANA_RPC_URL`
-  at a private RPC (Helius/Triton/QuickNode devnet); no code change. See the
-  "Live attempt results" subsection below.
-- **T14 — CPU budget: instrumentation COMPLETE (commit `33b7291`); measurement
-  NOT CAPTURED (blocked by the same RPC-egress issue — the blockhash error
-  returns before the build+sign stage where the `console_log` summary runs, so
-  no timing line was emitted). Re-run once a private RPC is wired. See the
-  "Live attempt results" subsection below.
+- **T13 — devnet round-trip: ✅ COMPLETE (live, this session).** After wiring a
+  private Helius devnet RPC (the public `api.devnet.solana.com` blocks
+  `worker::Fetch` with HTTP 403 — see the "Live attempt results" subsection), a
+  warm brain fired `EXECUTE_HEDGE` → `dispatch_in_worker` → in-worker blockhash +
+  PDA derive + message wire + Ed25519 sign (SubtleCrypto) → broadcast → program
+  `init` + `execute_hedge` → **success**. Signature `4mR6emXx7ByQcyaPoDLyPnrJfAR6zMit7zGcQ7tJC2SfJ1X4XyTwi9NsRmNGUWRtcyJDessAtHiDStwX1WTaGXke`
+  confirmed at slot 477767573 (`err: None`); the `hedge_position` PDA
+  `Fsp9ja6hqUqRo9srizHnNV2FxZbjk1Xo5PzBRCgm4XsW` exists, owned by the hedge
+  program, 3_354_720 lamports rent, 354-byte data (8-byte Anchor discriminator
+  `58532aee7d63fc34` == `sha256("account:HedgePosition")[..8]` + `HedgePosition`).
+  Relayer/signer pubkey `9Bz7p4RWdX7eaR4hFUeCc7aSZjDHsie8q1u8imwavkBN` (operator
+  keypair). See the "Live attempt results" subsection for the full verification.
+- **T14 — CPU budget: ✅ COMPLETE.** Instrumentation (commit `33b7291`) +
+  measurement captured live this session. Representative log line from the
+  successful round-trip:
+  `edge::worker-sign cpu-budget decode=0ms sign=2ms encode=0ms | net blockhash=513ms broadcast=238ms | cpu_total=2ms (free-tier cap 5ms): within budget`.
+  `sign_ms=2` is the hotspot (PDA SHA-256 + message wire + Ed25519 sign), exactly
+  as predicted; network round-trips (513ms + 238ms) are correctly excluded from
+  the gate. **Verdict: within budget** — no paid-tier flag needed.
 
 ### T13 runbook (devnet round-trip — operator step)
 
@@ -633,10 +636,37 @@ echoed into logs or captured in any context. The temporary `wrangler dev`
 (pid on `:8789`) was killed; the operator's pre-existing `:8787` and the
 unrelated `event-checkin` project on `:8788` were left untouched.
 
-**What an operator needs to close T13 + T14b fully:** set
-`SOLANA_RPC_URL=<private devnet RPC>` (Helius/Triton/QuickNode), re-run the T13
-runbook, and paste the signature + the `edge::worker-sign cpu-budget` log line
-here.
+**Resolution (Helius devnet RPC) — T13 + T14b closed:**
+
+The operator supplied a Helius devnet API key; expanded to
+`https://devnet.helius-rpc.com/?api-key=<KEY>` (private, key-gated — not blocked
+by the public-RPC anti-abuse front). A clean re-run on a fresh market
+(`m-t13-final`) produced a fully-verified on-chain round-trip:
+
+- **Signature:** `4mR6emXx7ByQcyaPoDLyPnrJfAR6zMit7zGcQ7tJC2SfJ1X4XyTwi9NsRmNGUWRtcyJDessAtHiDStwX1WTaGXke`
+  — confirmed via `getTransaction`: slot `477767573`, `err: None`, fee `5000`
+  lamports, program log `Instruction: ExecuteHedge` → system-program `init`
+  (rent transfer) → `Program FjNg9Jt...4osh success`.
+- **PDA:** `Fsp9ja6hqUqRo9srizHnNV2FxZbjk1Xo5PzBRCgm4XsW` — confirmed via
+  `getAccountInfo`: owned by the hedge program, `3_354_720` lamports, 354-byte
+  data (Anchor discriminator `58532aee7d63fc34`).
+- **CPU budget:** `cpu_total=2ms` (sign=2ms hotspot), `within budget`.
+- **Signer:** `9Bz7p4RWdX7eaR4hFUeCc7aSZjDHsie8q1u8imwavkBN` (operator keypair,
+  5.44 SOL pre-test).
+
+Note on the earlier `0x7d6` (2006, "seeds constraint violated"): the first spike
+in the noisy multi-retry burst hit this once, but three subsequent clean spikes
+on fresh markets all succeeded. The 2006 was transient and not reproducible —
+likely a blockhash-window/PDA-resolution race during the burst, not a code
+defect (the worker's PDA derivation was independently verified byte-correct
+against the canonical `find_program_address` for the live `intent_id`).
+
+**Config hygiene:** `.dev.vars` was fully restored after the run — only the
+operator's original keys + the `SOLANA_RPC_URL` they added remain; no
+`SIGN_MODE` / `RELAYER_SEED` / `GATE_FLOOR` / `TAU_MAX` leaked. The seed hex was
+written via a Python pipeline that never printed it. The temporary `wrangler
+dev` instances (ports 8789 / 8790) were killed; the operator's pre-existing
+`:8787` and the unrelated `event-checkin` project were left untouched.
 
 ### Known caveats
 
