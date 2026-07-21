@@ -58,6 +58,16 @@ use wasm_bindgen_futures::JsFuture;
 /// literal string `"Ed25519"`. Workerd inherits this from V8.
 const ALG_ED25519: &str = "Ed25519";
 
+/// The WebCrypto algorithm name for SHA-256 (used by [`sha256`]).
+///
+/// Per the W3C Web Crypto API, `SubtleCrypto.digest` accepts the algorithm
+/// name `"SHA-256"` (hyphenated). `crypto.subtle.digest("SHA-256", data)` is
+/// V8-native and is the hash the worker-resident signer uses for Solana PDA
+/// derivation (Plan 002 §2 D4 — `create_program_address` is one streaming
+/// SHA-256 over `seeds ++ [bump] ++ b"ProgramDerivedAddress" ++ program_id`).
+/// Solana's on-chain derivation uses the same SHA-256, so byte-parity holds.
+const ALG_SHA256: &str = "SHA-256";
+
 /// Required seed length for Ed25519 (per RFC 8032 — the secret scalar input).
 pub const ED25519_SEED_LEN: usize = 32;
 
@@ -248,6 +258,40 @@ pub async fn derive_public_key(seed: &[u8]) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(bytes)
+}
+
+/// Hash `bytes` with SHA-256 via SubtleCrypto, returning the 32-byte digest.
+///
+/// This is the worker-resident signer's PDA-derivation hash (Plan 002 §2 D4).
+/// Solana's `create_program_address` is one streaming SHA-256 over
+/// `seeds ++ [bump] ++ b"ProgramDerivedAddress" ++ program_id`; SubtleCrypto's
+/// `digest("SHA-256", data)` produces byte-identical output to `sha2::Sha256`
+/// (and to `solana_program::hash::hash`), so the worker derives the same PDAs
+/// as `solana-sdk` for identical inputs. Confirmed against known vectors under
+/// a JS runtime (see `sha256_of_empty_matches_known_vector`, `#[ignore]`-gated
+/// because `crypto.subtle` is absent from native `cargo test`).
+///
+/// # Errors
+/// - `"failed to get crypto.subtle: ..."` — runtime misconfig, retriable.
+/// - `"digest rejected: ..."` — V8 refused the call (shouldn't happen for
+///   SHA-256, which is mandatory in the WebCrypto spec).
+/// - `"digest returned N bytes, expected 32"` — V8 bug; SHA-256 is always 32.
+///
+/// # Panics
+/// Never.
+pub async fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
+    let data = Uint8Array::new_with_length(bytes.len() as u32);
+    data.copy_from(bytes);
+
+    let digest = subtle_call("digest", &[JsValue::from_str(ALG_SHA256), data.into()]).await?;
+
+    let out = js_buffer_to_vec(&digest)?;
+    if out.len() != 32 {
+        return Err(format!("digest returned {} bytes, expected 32", out.len()));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    Ok(arr)
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +492,43 @@ fn hex_nibble(c: u8) -> Result<u8, String> {
         b'A'..=b'F' => Ok(c - b'A' + 10),
         _ => Err(format!("invalid hex character: {c:?}")),
     }
+}
+
+/// Encode bytes as standard base64 (RFC 4648 §4) with mandatory `=` padding.
+///
+/// Companion to [`decode_base64_standard`]; used by the worker-resident signer's
+/// `sendTransaction` path, which carries the wire transaction as a base64-encoded
+/// string with `{encoding:"base64"}` (Plan 002 §2 D7 / risk R7). Pure / no I/O,
+/// so it is unit-testable at native `cargo test` time. Kept local to this module
+/// alongside the existing base64 *decoders* so the whole base64 surface lives in
+/// one place and we avoid pulling the `base64` crate into the wasm binary.
+pub(crate) fn encode_base64_standard(bytes: &[u8]) -> String {
+    const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // `div_ceil(3)` is the number of 3-byte groups (ceil handles the 1- or 2-byte
+    // tail); each group emits 4 base64 chars. MSRV ≥ 1.73 so `div_ceil` is stable.
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        // Pad short tail chunks with zeros so the 24-bit group is well-formed;
+        // the `chunk.len()` checks below emit `=` instead of the zero-derived
+        // trailing chars, matching RFC 4648.
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_STD[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_STD[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_STD[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_STD[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// Decode an unpadded base64url string into bytes (RFC 7515 §2 / JWK encoding).
@@ -666,6 +747,86 @@ mod tests {
         // rejects anything else (e.g. "ED25519", "ed25519") with a
         // NotSupportedError. Pinning this here catches typo regressions.
         assert_eq!(ALG_ED25519, "Ed25519");
+    }
+
+    #[test]
+    fn alg_sha256_string_is_canonical_w3c_identifier() {
+        // WebCrypto's `digest` accepts the hyphenated "SHA-256" only; V8 rejects
+        // "SHA256" / "sha-256" with a NotSupportedError. Pinning here catches a
+        // typo regression that would surface only at PDA-derivation time.
+        assert_eq!(ALG_SHA256, "SHA-256");
+    }
+
+    // ----- base64 standard encoder (sendTransaction wire-tx encoding) --------
+
+    #[test]
+    fn encode_base64_standard_handles_empty_input() {
+        assert_eq!(encode_base64_standard(b""), "");
+    }
+
+    #[test]
+    fn encode_base64_standard_matches_rfc_4648_test_vectors() {
+        // RFC 4648 §10 canonical vectors — the same fixtures every base64
+        // implementation is graded against. The sendTransaction wire tx is
+        // 348 bytes (a non-multiple-of-3 tail), so the two-byte / one-byte
+        // padded tails below are the cases that actually occur in production.
+        assert_eq!(encode_base64_standard(b"f"), "Zg==");
+        assert_eq!(encode_base64_standard(b"fo"), "Zm8=");
+        assert_eq!(encode_base64_standard(b"foo"), "Zm9v");
+        assert_eq!(encode_base64_standard(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64_standard(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64_standard(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn encode_base64_standard_round_trips_with_decode_base64_standard() {
+        // The encoder must produce output the sibling decoder accepts and
+        // reproduces — the sendTransaction path encodes and any future
+        // fixture-based parser would decode.
+        use super::{decode_base64_standard, encode_base64_standard};
+        for case in [
+            &b""[..],
+            &b"\x00"[..],
+            &b"abc"[..],
+            &b"execute_hedge wire payload"[..],
+            &(0u8..=255).collect::<Vec<u8>>(),
+        ] {
+            let encoded = encode_base64_standard(case);
+            let decoded = decode_base64_standard(&encoded).expect("round-trip decodes");
+            assert_eq!(decoded, case, "round-trip mismatch for {encoded}");
+        }
+    }
+
+    // ----- sha256 runtime behaviour (JS-runtime only) ----------------------
+
+    #[tokio::test]
+    #[ignore = "crypto.subtle is absent from native cargo test; run under \
+                wrangler dev or wasm-bindgen-test to exercise the V8 path"]
+    async fn sha256_of_empty_matches_known_vector() {
+        // NIST FIPS 180-4 / RFC 6234 canonical empty-input SHA-256 digest.
+        // PDA derivation byte-parity with solana-sdk depends on V8 producing
+        // exactly this value. Mirrors the spike's runtime-verification model
+        // for Ed25519 (issue 003): the native test pins the expected vector;
+        // the JS runtime proves the bridge produces it.
+        let digest = super::sha256(b"").await.expect("sha256 of empty succeeds");
+        let expected =
+            decode_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+                .expect("hex decodes");
+        assert_eq!(digest.as_slice(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    #[ignore = "crypto.subtle is absent from native cargo test; run under \
+                wrangler dev or wasm-bindgen-test to exercise the V8 path"]
+    async fn sha256_of_abc_matches_known_vector() {
+        // NIST FIPS 180-4 test vector: sha256("abc"). A second, non-empty
+        // vector guards against a degenerate "always return empty-input hash"
+        // bug and confirms multi-byte inputs hash correctly.
+        let digest = super::sha256(b"abc").await.expect("sha256 of abc succeeds");
+        let expected =
+            decode_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+                .expect("hex decodes");
+        assert_eq!(digest.as_slice(), expected.as_slice());
     }
 
     // ----- PKCS#8 wrapping (the V8 "raw" ambiguity fix) --------------------

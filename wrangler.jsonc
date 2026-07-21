@@ -72,7 +72,16 @@
     // a request indefinitely. Default 25_000 ms — comfortably under the
     // Workers cron wall-clock limit (30 s free / 5 min paid). Set to 0 to
     // disable (local debugging only).
-    "TXLINE_POLL_TIMEOUT_MS": "25000"
+    "TXLINE_POLL_TIMEOUT_MS": "25000",
+    // Plan 002 — where EXECUTE_HEDGE intents are signed + submitted.
+    // `relayer` (default, production): the worker POSTs the intent JSON to
+    // `SOLANA_INTENT_BROKER_URL`; the native relayer signs + broadcasts.
+    // `worker` (free-tier / dev / demo): the worker signs + submits in-process
+    // via SubtleCrypto + JSON-RPC `sendTransaction`, reading `RELAYER_SEED` +
+    // `SOLANA_RPC_URL`. The relayer path stays byte-untouched when this is
+    // unset or `relayer` (Plan 002 risk R2). Case-insensitive; unknown values
+    // fail loudly at first request.
+    "SIGN_MODE": "relayer"
   },
 
   // Secrets (do NOT commit real values — set with `wrangler secret put`):
@@ -83,7 +92,16 @@
   //                              from POST /api/token/activate after the
   //                              on-chain `subscribe` tx. Persistent across
   //                              Guest JWT renewals.
-  //   SOLANA_INTENT_BROKER_URL — relayer/signer endpoint for EXECUTE_HEDGE intents
+  //   SOLANA_INTENT_BROKER_URL — relayer/signer endpoint for EXECUTE_HEDGE
+  //                              intents (SIGN_MODE=relayer only).
+  //   RELAYER_SEED             — Plan 002 (SIGN_MODE=worker only): the 32-byte
+  //                              Ed25519 seed as LOWERCASE HEX (64 chars), the
+  //                              worker-resident signer signs with. Mainnet
+  //                              hazard: no process boundary between brain and
+  //                              signer (risk R5) — keep on devnet / demo.
+  //   SOLANA_RPC_URL           — Plan 002 (SIGN_MODE=worker only): the Solana
+  //                              JSON-RPC endpoint the worker broadcasts via
+  //                              (e.g. https://api.devnet.solana.com).
 
   "observability": {
     "enabled": true,

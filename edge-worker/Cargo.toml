@@ -36,6 +36,25 @@ serde_json = "1"
 # Isolated to this crate (not katgpt-core) so the core stays maximally portable.
 blake3 = "1"
 
+# Worker-resident signer port (Plan 002, issue 003 Phase 1-6).
+# `borsh` serializes `ExecuteHedgeArgs` byte-for-byte against the on-chain Anchor
+# layout (the args struct has two String fields — hand-rolling the compact-u32
+# length prefix invites a silent byte mismatch with the program's deserializer).
+# `bs58` encodes/decodes the base58 Solana account keys the wire format needs
+# (relayer pubkey, program id, recent blockhash). Both are pure Rust,
+# wasm-friendly, and already present in the transitive tree via `relayer`.
+#
+# borsh 1.x gates the `BorshSerialize` derive macro behind the `derive` feature
+# (it is OFF by default, unlike 0.10). The relayer gets it transitively via
+# feature-unification through its solana/anchor tree; the worker has no such
+# enabler, so the feature must be explicit or `#[derive(BorshSerialize)]` won't
+# expand and `args.serialize(...)` won't resolve.
+borsh = { version = "1", features = ["derive"] }
+# bs58's latest line is 0.5.x (there is no 1.x on crates.io). Pinned to match
+# `relayer` (Cargo.toml L74) so the worker and relayer share one copy in the
+# transitive tree — no duplicate `bs58` in the wasm binary.
+bs58 = "0.5"
+
 # StreamExt for consuming `worker::ByteStream` chunk-by-chunk in the streaming
 # SSE ingestion path (`pipeline::run_tick_streaming`). Already in the dependency
 # tree transitively via `worker`; added directly so the trait is in scope without
@@ -58,6 +77,19 @@ wasm-bindgen = "0.2"
 [dev-dependencies]
 # Native-only test helpers; never compiled into the wasm payload.
 serde_json = "1"
+
+# `#[tokio::test]` for the worker's JS-runtime-only `#[ignore]` tests on the
+# SubtleCrypto bridge (e.g. `sha256_of_empty_matches_known_vector`). tokio is
+# already in the transitive tree; declaring it directly brings the `macros` +
+# `rt` features into the test build. Dev-deps never reach the wasm payload.
+tokio = { version = "1", features = ["macros", "rt"] }
+
+# Native SHA-256 reference for the PDA-derivation byte-parity test (Plan 002 T4)
+# and the discriminator three-way assertion (T11). The worker's wasm path hashes
+# via SubtleCrypto (`crate::subtle::sha256`); native `cargo test` has no
+# `crypto.subtle`, so these fixtures use `sha2` as the ground truth instead.
+# Dev-deps never reach the wasm payload, so this adds zero bytes to the bundle.
+sha2 = "0.10"
 
 # NOTE: the release profile is defined once at the workspace root so every member
 # (including the `katgpt-core` dependency) shares identical optimisation flags.

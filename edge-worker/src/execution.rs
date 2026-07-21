@@ -28,8 +28,11 @@
 use katgpt_core::{Action, AuditSnapshot, HedgeIntent};
 use worker::{Env, Fetch, Headers, Method, Request, RequestInit, Result};
 
-use crate::config::EdgeConfig;
+use crate::config::{EdgeConfig, SignMode};
+use crate::onchain::cpu_budget::CpuBudget;
+use crate::onchain::{rpc, tx};
 use crate::state::with_cache;
+use crate::subtle;
 pub use crate::types::{BrokerOutcome, DispatchOutcome};
 
 // The canonical byte encoding now lives in `katgpt-core` so the off-chain
@@ -142,6 +145,13 @@ pub async fn send_to_broker(
     if intent.action != Action::ExecuteHedge {
         return Ok(None);
     }
+    // Plan 002 §2 D1 — the SIGN_MODE seam. `Worker` signs + submits in-process;
+    // `Relayer` (default) falls through to the existing broker HTTP path below,
+    // byte-untouched (risk R2). The seam is a single branch so the production
+    // path can never drift.
+    if cfg.sign_mode == SignMode::Worker {
+        return dispatch_in_worker(intent, cfg).await;
+    }
     let broker_secret = match cfg.solana_intent_broker_url.as_ref() {
         Some(url) => url,
         None => {
@@ -199,6 +209,113 @@ pub async fn send_to_broker(
     let mut parsed: BrokerOutcome = serde_json::from_str(&body_text).unwrap_or_default();
     parsed.status = status;
     Ok(Some(parsed))
+}
+
+/// Sign + submit an `EXECUTE_HEDGE` intent entirely in-worker (Plan 002,
+/// `SIGN_MODE=worker`). The worker-resident counterpart to [`send_to_broker`]'s
+/// relayer HTTP path: instead of POSTing the intent JSON, it derives the signer
+/// pubkey, builds + signs the transaction via SubtleCrypto, fetches a fresh
+/// blockhash, and broadcasts via `sendTransaction`.
+///
+/// Returns the same [`BrokerOutcome`] shape the relayer path produces so
+/// [`execute_intent`] / [`DispatchOutcome`] need no changes. `relayer_pubkey`
+/// is the worker's derived pubkey (base58); `signature` is the on-chain
+/// signature returned by `sendTransaction`.
+///
+/// # Q2 resolution (Plan 002 §6) — record-only on config typos
+/// If `RELAYER_SEED` or `SOLANA_RPC_URL` is unset, the intent is recorded but
+/// not dispatched (`Ok(None)`), mirroring the relayer path's "broker URL unset"
+/// behaviour. A config typo never fails a tick. All other failures (RPC reject,
+/// signing error, malformed seed) surface as a `worker::Error` so the pipeline
+/// marks the tick failed — same severity as a relayer non-2xx.
+async fn dispatch_in_worker(
+    intent: &HedgeIntent,
+    cfg: &EdgeConfig,
+) -> Result<Option<BrokerOutcome>> {
+    // Q2: missing worker-path bindings degrade to record-only (warn + skip).
+    let (seed_secret, rpc_secret) = match (cfg.relayer_seed.as_ref(), cfg.solana_rpc_url.as_ref()) {
+        (Some(seed), Some(rpc)) => (seed, rpc),
+        _ => {
+            worker::console_log!(
+                "EXECUTE_HEDGE for market `{}` recorded but RELAYER_SEED / SOLANA_RPC_URL are unset under SIGN_MODE=worker; skipping dispatch.",
+                intent.market_id
+            );
+            return Ok(None);
+        }
+    };
+
+    // T14 (Plan 002 §7) — CPU-budget instrumentation. Wall-clock deltas are
+    // captured between `await` points; on the Workers runtime each request is
+    // single-threaded and idle across awaits, so a sync block's wall-clock ≈
+    // its CPU time. Network round-trips are captured separately for log context
+    // but excluded from the free-tier gate (see `CpuBudget`).
+    let t0 = worker::Date::now().as_millis();
+
+    // Decode the 32-byte Ed25519 seed from hex (Plan 002 §2 D8 / T10: hex, not
+    // base58 — matches `subtle::decode_hex`, already unit-tested).
+    let seed_bytes = subtle::decode_hex(seed_secret.as_str())
+        .map_err(|e| worker::Error::from(format!("edge::worker-sign seed decode: {e}")))?;
+    if seed_bytes.len() != 32 {
+        return Err(worker::Error::from(format!(
+            "edge::worker-sign seed is {} bytes, expected 32",
+            seed_bytes.len()
+        )));
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&seed_bytes);
+
+    // Program id comes from the intent (the brain copied it from
+    // `SOLANA_PROGRAM_ID`) — matches the relayer's `build_instruction`, so the
+    // derived hedge_position PDA agrees byte-for-byte.
+    let program_id = tx::decode_pubkey_b58(&intent.target_program_id)
+        .map_err(|e| worker::Error::from(format!("edge::worker-sign program id decode: {e}")))?;
+
+    let t1 = worker::Date::now().as_millis();
+
+    // Fresh blockhash → build + sign → broadcast. Each step's error carries the
+    // greppable `edge::worker-sign` prefix so a failure is traceable in logs.
+    let blockhash = rpc::get_latest_blockhash(rpc_secret.as_str())
+        .await
+        .map_err(|e| worker::Error::from(format!("edge::worker-sign blockhash: {e}")))?;
+
+    let t2 = worker::Date::now().as_millis();
+
+    let signed = tx::build_signed_transaction(intent, &seed, &program_id, blockhash)
+        .await
+        .map_err(|e| worker::Error::from(format!("edge::worker-sign build+sign: {e}")))?;
+
+    let t3 = worker::Date::now().as_millis();
+
+    let signature = rpc::send_transaction(rpc_secret.as_str(), &signed.wire_bytes)
+        .await
+        .map_err(|e| worker::Error::from(format!("edge::worker-sign broadcast: {e}")))?;
+
+    let t4 = worker::Date::now().as_millis();
+
+    // The signer identity the worker signed with, base58-encoded for the
+    // BrokerOutcome / dashboard surface.
+    let relayer_pubkey = bs58::encode(&signed.signer_pubkey).into_string();
+
+    let t5 = worker::Date::now().as_millis();
+
+    // Assemble the per-stage deltas and surface the gate verdict. `saturating_sub`
+    // guards against any clock non-monotonicity; stages are independent so a
+    // zero reading for a sub-ms stage is expected (millisecond quantisation).
+    let budget = CpuBudget {
+        decode_ms: t1.saturating_sub(t0),
+        sign_ms: t3.saturating_sub(t2),
+        encode_ms: t5.saturating_sub(t4),
+        blockhash_ms: t2.saturating_sub(t1),
+        broadcast_ms: t4.saturating_sub(t3),
+    };
+    worker::console_log!("{}", budget.summary());
+
+    Ok(Some(BrokerOutcome {
+        status: 200,
+        signature: Some(signature),
+        intent_id: Some(intent.intent_id.clone()),
+        relayer_pubkey: Some(relayer_pubkey),
+    }))
 }
 
 /// Orchestrate the full Execution Intent Layer for one finalized intent.
